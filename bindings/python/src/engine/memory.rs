@@ -168,7 +168,7 @@ impl LoadPlan {
     }
 
     /// The chunks' byte ranges in the file
-    fn file_chunks(&self) -> Box<[Range<u64>]> {
+    pub(super) fn file_chunks(&self) -> Box<[Range<u64>]> {
         let at = |n: usize| (self.in_file_offset + n) as u64;
         self.chunks.iter().map(|c| at(c.start)..at(c.end)).collect()
     }
@@ -348,7 +348,7 @@ pub trait Gather: Send + Sync {
 }
 
 /// Host memory, copied by the worker
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub struct Host;
 
 #[cfg(target_os = "linux")]
@@ -364,7 +364,7 @@ impl Gather for Host {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl Scatter for Host {
     fn scatter(
         &self,
