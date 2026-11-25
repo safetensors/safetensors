@@ -28,11 +28,6 @@ pub unsafe trait Backing: Send + Sync {
 }
 
 /// Zeroed host memory, aligned to [`DIRECT_ALIGN`]
-#[cfg(any(
-    test,
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 pub struct HostMemory {
     _bytes: Vec<u8>,
     /// of the aligned start in `_bytes`, taken with `as_mut_ptr`
@@ -40,11 +35,6 @@ pub struct HostMemory {
     size: usize,
 }
 
-#[cfg(any(
-    test,
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 impl HostMemory {
     pub fn new(size: usize) -> Self {
         let padded = size.checked_add(DIRECT_ALIGN).expect("pool size overflows");
@@ -61,11 +51,6 @@ impl HostMemory {
 
 // SAFETY: `size` bytes at `addr` in `_bytes`, which is neither resized nor
 // accessed otherwise until dropped
-#[cfg(any(
-    test,
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 unsafe impl Backing for HostMemory {
     fn ptr(&self) -> *mut u8 {
         self.addr as *mut u8
@@ -144,11 +129,6 @@ pub struct SlabPool {
 
 impl SlabPool {
     /// A pool of `slabs` slabs of `slab_size` bytes in host memory
-    #[cfg(any(
-        test,
-        target_os = "linux",
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
     pub fn host(slabs: usize, slab_size: usize) -> Arc<Self> {
         let size = slabs.checked_mul(slab_size).expect("pool size overflows");
         Self::new(Box::new(HostMemory::new(size)), slab_size)
