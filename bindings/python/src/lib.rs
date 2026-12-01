@@ -5,28 +5,31 @@ mod dlpack;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
 
+mod engine;
+
 use core::slice;
 use memmap2::{Mmap, MmapOptions};
-use pyo3::exceptions::{PyException, PyFileNotFoundError};
+use pyo3::buffer::PyUntypedBuffer;
+use pyo3::exceptions::{PyException, PyOSError};
 use pyo3::prelude::*;
-use pyo3::sync::OnceLockExt;
+use pyo3::sync::{OnceLockExt, PyOnceLock};
 use pyo3::types::IntoPyDict;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use pyo3::types::PyCapsule;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyList, PySlice, PyTuple};
 use pyo3::Bound as PyBound;
 use pyo3::{intern, PyErr};
-use safetensors::slice::TensorIndexer;
+use safetensors::slice::{slice_layout, InvalidSlice, TensorIndexer};
 use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
 use safetensors::View;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
 
 static TORCH_MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
 static NUMPY_MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
@@ -40,7 +43,7 @@ static TORCH_MPS_DLPACK: OnceLock<bool> = OnceLock::new();
 
 /// Describes a single tensor passed to [`serialize`] / [`serialize_file`].
 ///
-/// Constructed from Python as `TensorSpec(dtype, shape, data_ptr, data_len)`.
+/// Constructed from Python as `TensorSpec(dtype, shape, data)`.
 /// The dtype string is validated at construction; an unknown dtype raises
 /// immediately rather than failing further inside the serializer.
 ///
@@ -51,26 +54,22 @@ static TORCH_MPS_DLPACK: OnceLock<bool> = OnceLock::new();
 /// transparently doubles the last dimension so `spec.shape` always reflects
 /// the logical element count.
 ///
-/// SAFETY: `data_ptr` is a raw memory address. It must reference a contiguous
-/// buffer encoded in the safetensors format's little-endian byte order. This
-/// type borrows the raw bytes and does not own, copy, byteswap, or otherwise
-/// transform them. The caller must ensure the underlying buffer stays alive
-/// for the duration of every `serialize` / `serialize_file` call that consumes
-/// this spec.
-#[pyclass(frozen, from_py_object)]
-#[derive(Clone, Debug)]
+/// `data` is an object exposing the tensor's bytes through the buffer protocol
+/// (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
+/// little-endian order, as many bytes as `dtype` and `shape` take. The spec
+/// holds the buffer, which keeps the memory alive until the spec is dropped.
+#[pyclass(frozen)]
 struct TensorSpec {
     dtype: Dtype,
     shape: Vec<usize>,
-    data_ptr: u64,
-    data_len: usize,
+    data: PyUntypedBuffer,
 }
 
 #[pymethods]
 impl TensorSpec {
     #[new]
-    #[pyo3(signature = (*, dtype, shape, data_ptr, data_len))]
-    fn new(dtype: &str, shape: Vec<usize>, data_ptr: u64, data_len: usize) -> PyResult<Self> {
+    #[pyo3(signature = (*, dtype, shape, data))]
+    fn new(dtype: &str, shape: Vec<usize>, data: &PyBound<'_, PyAny>) -> PyResult<Self> {
         let dtype = parse_dtype_str(dtype)?;
         let mut shape = shape;
         // F4 packs two elements per byte; the safetensors header records the
@@ -84,12 +83,21 @@ impl TensorSpec {
                 ))
             })?;
         }
-        Ok(Self {
-            dtype,
-            shape,
-            data_ptr,
-            data_len,
-        })
+        let data = PyUntypedBuffer::get(data)?;
+        if !data.is_c_contiguous() {
+            return Err(SafetensorError::new_err("data is not C-contiguous"));
+        }
+        let expected = shape
+            .iter()
+            .try_fold(dtype.bitsize(), |bits, dim| bits.checked_mul(*dim))
+            .map(|bits| bits.div_ceil(8));
+        if expected != Some(data.len_bytes()) {
+            return Err(SafetensorError::new_err(format!(
+                "data is {} bytes, which {dtype} of shape {shape:?} is not",
+                data.len_bytes()
+            )));
+        }
+        Ok(Self { dtype, shape, data })
     }
 
     /// The tensor's dtype as its safetensors format code (e.g. `"F32"`, `"BF16"`,
@@ -108,25 +116,18 @@ impl TensorSpec {
         self.shape.clone()
     }
 
-    /// The raw memory address of the tensor's contiguous buffer.
-    #[getter]
-    fn data_ptr(&self) -> u64 {
-        self.data_ptr
-    }
-
     /// The length of the tensor's buffer in bytes.
     #[getter]
     fn data_len(&self) -> usize {
-        self.data_len
+        self.data.len_bytes()
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "TensorSpec(dtype='{}', shape={:?}, data_ptr={}, data_len={})",
+            "TensorSpec(dtype='{}', shape={:?}, data_len={})",
             self.dtype(),
             self.shape,
-            self.data_ptr,
-            self.data_len
+            self.data_len()
         )
     }
 }
@@ -141,16 +142,17 @@ impl View for &TensorSpec {
     }
 
     fn data(&self) -> Cow<'_, [u8]> {
-        let p = self.data_ptr as *const u8;
-        // SAFETY: validated by the caller; see the struct-level safety note.
-        unsafe {
-            let slice = slice::from_raw_parts(p, self.data_len);
-            Cow::Borrowed(slice)
+        let len = self.data.len_bytes();
+        if len == 0 {
+            return Cow::Borrowed(&[]);
         }
+        // SAFETY: the buffer `self` holds keeps `len` contiguous bytes alive at
+        // this address
+        Cow::Borrowed(unsafe { slice::from_raw_parts(self.data.buf_ptr() as *const u8, len) })
     }
 
     fn data_len(&self) -> usize {
-        self.data_len
+        self.data.len_bytes()
     }
 }
 
@@ -189,17 +191,10 @@ fn parse_dtype_str(dtype: &str) -> PyResult<Dtype> {
 
 /// Serializes raw data.
 ///
-/// NOTE: the caller is required to ensure any pointer passed via `TensorSpec.data_ptr` is valid
-/// and stays alive for the duration of the serialization.
-/// We will remove the need for the caller to hold references themselves when we drop support for
-/// python versions prior to 3.11 where the `PyBuffer` API is available.
-/// Creating a `PyBuffer` will enable us to hold a reference to each passed in data array,
-/// increasing its ref count preventing the gc from collecting it while we serialize.
-///
 /// Args:
 ///     tensor_dict (`Dict[str, TensorSpec]`):
 ///         Mapping of tensor name to its `TensorSpec`, e.g.:
-///             {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data_ptr=1234, data_len=24)}
+///             {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data=array)}
 ///     metadata (`Dict[str, str]`, *optional*):
 ///         The optional purely text annotations
 ///
@@ -227,17 +222,10 @@ fn serialize<'b>(
 
 /// Serializes raw data into file.
 ///
-/// NOTE: the caller is required to ensure any pointer passed via `TensorSpec.data_ptr` is valid
-/// and stays alive for the duration of the serialization.
-/// We will remove the need for the caller to hold references themselves when we drop support for
-/// python versions prior to 3.11 where the `PyBuffer` API is available.
-/// Creating a `PyBuffer` will enable us to hold a reference to each passed in data array,
-/// increasing its ref count preventing the gc from collecting it while we serialize.
-///
 /// Args:
 ///     tensor_dict (`Dict[str, TensorSpec]`):
 ///         Mapping of tensor name to its `TensorSpec`, e.g.:
-///             {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data_ptr=1234, data_len=24)}
+///             {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data=array)}
 ///     filename (`str`, or `os.PathLike`):
 ///         The name of the file to write into.
 ///     metadata (`Dict[str, str]`, *optional*):
@@ -352,8 +340,13 @@ fn parse_indexers(slices: &PyBound<'_, PyAny>, shape: &[usize]) -> PyResult<Vec<
                 dim_idx += 1;
             }
         } else if let Ok(slice) = it.cast::<PySlice>() {
-            let start: Option<usize> = slice.getattr(intern!(py, "start"))?.extract()?;
-            let stop: Option<usize> = slice.getattr(intern!(py, "stop"))?.extract()?;
+            let dim = shape.get(dim_idx).copied().unwrap_or(0);
+            // Negative bounds count from the end, clamped at 0 as in Python.
+            let resolve = |bound: Option<isize>| {
+                bound.map(|b| usize::try_from(b).unwrap_or_else(|_| dim.saturating_add_signed(b)))
+            };
+            let start = resolve(slice.getattr(intern!(py, "start"))?.extract()?);
+            let stop = resolve(slice.getattr(intern!(py, "stop"))?.extract()?);
             let step_raw: i64 = slice
                 .getattr(intern!(py, "step"))?
                 .extract::<Option<i64>>()?
@@ -653,12 +646,503 @@ impl Version {
     }
 }
 
+/// What one span is handed out as: its tensor's name and torch dtype, and the
+/// shape torch allocates for its planned part.
+struct SpanMeta {
+    name: String,
+    dtype: Py<PyAny>,
+    storage_shape: Vec<usize>,
+}
+
+/// The tensors of one file loading to a CUDA device in the background, see
+/// [`safe_open::prefetch`]. Each tensor is handed out once, by [`Self::take`] or
+/// by iterating. Tensors are allocated by torch on the CUDA stream current at
+/// `prefetch`, so torch accounts for them and frees each one when dropped;
+/// tensors not taken are released at `close`.
+///
+/// Tensors are ready on any stream when handed out. Their memory is kept for the
+/// stream current at hand-out too; reading one on yet another stream needs
+/// `record_stream`, as for any torch tensor.
+#[pyclass(frozen)]
+pub struct PrefetchLoader {
+    loader: Loader<Py<PyAny>>,
+    /// per span, aligned with the spans given to `loader`
+    names: Vec<String>,
+    /// tensor name -> span index
+    index_map: HashMap<String, usize>,
+    device: i32,
+    /// the stream torch allocated the tensors on
+    alloc_stream: u64,
+    background: Arc<Background>,
+}
+
+/// Reader threads of the loader `get_tensors` loads to a CUDA device with
+const GET_TENSORS_THREADS: usize = 16;
+
+/// Bytes of the plan torch allocates ahead of the read schedule
+const ALLOC_AHEAD: usize = 1 << 30;
+
+/// At most this many tensors, and about this many bytes, per batch: the workers
+/// copy one batch while torch allocates the next, and the GIL is held per batch
+const BATCH_TENSORS: usize = 256;
+const BATCH_BYTES: usize = 16 << 20;
+
+const ALLOCATOR_THREAD: &str = "safetensors-prefetch-alloc";
+
+/// Largest block warmed in torch's cache ahead of the tensors that split it: one
+/// cudaMalloc for all of them, and a tensor kept alive pins no more than this.
+const WARM_PIECE: usize = 256 << 20;
+
+/// The largest cached block torch still splits for smaller requests on `device`:
+/// [`WARM_PIECE`], less when `max_split_size` is set, 0 when torch reports none.
+/// Call once torch's CUDA is initialised: the stats are empty before.
+/// The sizes here and in [`Allocation::new`] mirror torch's caching allocator.
+fn warm_piece(torch: &PyBound<'_, PyModule>, device: i32) -> usize {
+    let max_split = || -> PyResult<i64> {
+        let py = torch.py();
+        torch
+            .getattr(intern!(py, "cuda"))?
+            .call_method1(intern!(py, "memory_stats_as_nested_dict"), (device,))?
+            .get_item(intern!(py, "max_split_size"))?
+            .extract()
+    };
+    match max_split() {
+        Ok(n) if n < 0 => WARM_PIECE, // unlimited
+        // blocks of max_split_size or more are never split, and torch rounds segments up to 2 MiB
+        Ok(n) => WARM_PIECE.min((n as usize).saturating_sub(2 << 20)),
+        Err(_) => 0,
+    }
+}
+
+/// The CUDA stream current on `device` in this thread, with its raw handle.
+fn current_stream<'py>(py: Python<'py>, device: i32) -> PyResult<(PyBound<'py, PyAny>, u64)> {
+    let stream = get_module(py, &TORCH_MODULE)?
+        .getattr(intern!(py, "cuda"))?
+        .call_method1(intern!(py, "current_stream"), (device,))?;
+    let raw = stream.getattr(intern!(py, "cuda_stream"))?.extract()?;
+    Ok((stream, raw))
+}
+
+/// A tensor torch could not allocate: `reason` names it, `cause` is torch's error.
+struct AllocFailure {
+    reason: String,
+    cause: PyErr,
+}
+
+impl AllocFailure {
+    fn into_pyerr(self, py: Python<'_>) -> PyErr {
+        let err = SafetensorError::new_err(self.reason);
+        err.set_cause(py, Some(self.cause));
+        err
+    }
+}
+
+/// The planned tensors still to allocate, in plan order.
+struct Allocation {
+    metas: Vec<SpanMeta>,
+    sizes: Vec<usize>,
+    /// per span, the planned bytes before it; one more entry for the total
+    before: Vec<usize>,
+    /// per span, the warm-up block allocated and dropped before it, 0 for none
+    warm: Vec<usize>,
+    /// off after the first warm-up that fails
+    warming: bool,
+    next: usize,
+    device: i32,
+}
+
+impl Allocation {
+    fn new(metas: Vec<SpanMeta>, sizes: Vec<usize>, piece: usize, device: i32) -> Self {
+        let before = std::iter::once(0)
+            .chain(sizes.iter().scan(0, |sum, &n| {
+                *sum += n;
+                Some(*sum)
+            }))
+            .collect();
+        // a piece is a run of tensors over 1 MiB (smaller ones come from torch's small
+        // pool and don't end a run) whose rounded sizes sum to at most `piece`
+        let split = |n: usize| n > 1 << 20;
+        let mut warm = vec![0; sizes.len()];
+        let mut warmed = 0; // tensors before `warmed` have their block
+        for i in 0..sizes.len() {
+            if piece == 0 || i < warmed || !split(sizes[i]) {
+                continue;
+            }
+            let (mut bytes, mut count, mut end) = (0, 0, i);
+            for (j, &n) in sizes.iter().enumerate().skip(i) {
+                if split(n) {
+                    let n = n.next_multiple_of(512);
+                    if bytes + n > piece {
+                        break;
+                    }
+                    bytes += n;
+                    count += 1;
+                }
+                end = j + 1;
+            }
+            warmed = end.max(i + 1);
+            if count > 1 {
+                warm[i] = bytes;
+            }
+        }
+        Self {
+            metas,
+            sizes,
+            before,
+            warm,
+            warming: true,
+            next: 0,
+            device,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.next == self.sizes.len()
+    }
+
+    /// Allocates the next tensors, on the current stream, until the first `target`
+    /// planned bytes have a destination or the batch is full.
+    fn batch(
+        &mut self,
+        py: Python<'_>,
+        target: usize,
+    ) -> Result<Vec<(u64, Py<PyAny>)>, AllocFailure> {
+        let torch = get_module(py, &TORCH_MODULE).map_err(|cause| AllocFailure {
+            reason: "torch is not imported".into(),
+            cause,
+        })?;
+        // one device object for the batch: torch parses a device string at every call
+        let kwargs = torch
+            .getattr(intern!(py, "device"))
+            .and_then(|device| device.call1(("cuda", self.device)))
+            .and_then(|device| [(intern!(py, "device"), device)].into_py_dict(py))
+            .map_err(|cause| AllocFailure {
+                reason: format!("cannot allocate on cuda:{}: {cause}", self.device),
+                cause,
+            })?;
+        let mut dsts = Vec::new();
+        let first = self.before[self.next];
+        while !self.done()
+            && self.before[self.next] < target
+            && self.before[self.next] - first < BATCH_BYTES
+            && dsts.len() < BATCH_TENSORS
+        {
+            let i = self.next;
+            let (meta, size) = (&self.metas[i], self.sizes[i]);
+            if self.warming && self.warm[i] > 0 {
+                // best effort: the tensors may still fit without it. Not past the free
+                // memory: torch would flush the caller's cache to retry
+                let free = || -> PyResult<usize> {
+                    let cuda = torch.getattr(intern!(py, "cuda"))?;
+                    cuda.call_method1(intern!(py, "mem_get_info"), (self.device,))?
+                        .get_item(0)?
+                        .extract()
+                };
+                if free().is_ok_and(|free| free >= self.warm[i]) {
+                    self.warming = get_pydtype(torch, Dtype::U8, false)
+                        .and_then(|uint8| {
+                            torch_empty_cuda(py, torch, &uint8, &[self.warm[i]], &kwargs)
+                        })
+                        .is_ok();
+                }
+            }
+            let tensor = (|| -> PyResult<(u64, Py<PyAny>)> {
+                let tensor =
+                    torch_empty_cuda(py, torch, &meta.dtype, &meta.storage_shape, &kwargs)?;
+                let tensor = tensor.bind(py);
+                let nbytes: usize = tensor.getattr(intern!(py, "nbytes"))?.extract()?;
+                if nbytes != size {
+                    return Err(SafetensorError::new_err(format!(
+                        "torch allocated {nbytes} bytes for {size} bytes of data"
+                    )));
+                }
+                let ptr: u64 = tensor.call_method0(intern!(py, "data_ptr"))?.extract()?;
+                Ok((ptr, tensor.clone().unbind()))
+            })();
+            match tensor {
+                Ok(dst) => dsts.push(dst),
+                Err(cause) => {
+                    return Err(AllocFailure {
+                        reason: format!(
+                            "cannot allocate {} ({size} bytes) on cuda:{}: {cause}",
+                            meta.name, self.device
+                        ),
+                        cause,
+                    })
+                }
+            }
+            self.next += 1;
+        }
+        Ok(dsts)
+    }
+}
+
+/// What a loader runs besides its workers: the thread that allocates as the load
+/// advances. Shared with that thread and, weakly, with the `atexit` hook.
+struct Background {
+    stop: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    feed: Feed<Py<PyAny>>,
+    /// the stream current at `prefetch`, made current in the allocator thread
+    stream: Py<PyAny>,
+    stream_raw: u64,
+    /// torch's error, when the allocator thread failed to allocate
+    error: OnceLock<PyErr>,
+    /// set once the allocator thread ended, after releasing the tensors not taken
+    /// on `error`; set from the start when there is no such thread
+    exited: Mutex<bool>,
+    exit: Condvar,
+}
+
+impl Background {
+    /// Stops the allocator thread, then the workers, and returns once they exited;
+    /// waits without the GIL. The tensors not taken stay with the loader.
+    fn halt(&self, py: Python<'_>) {
+        self.stop.store(true, Ordering::Release);
+        let thread = self.thread.lock().unwrap().take();
+        py.detach(|| {
+            // wakes the allocator thread
+            self.feed.stop();
+            match thread {
+                // dropped from the allocator thread itself (a collection it triggered):
+                // it returns on its own once it sees `stop`
+                Some(t) if t.thread().id() == std::thread::current().id() => {}
+                Some(t) => {
+                    let _ = t.join();
+                }
+                // another closer joins it
+                None => self.wait_exited(),
+            }
+            self.feed.halt();
+        });
+    }
+
+    /// Waits until the allocator thread exited, or returns at once on an allocator
+    /// thread, which may be this one. Call without the GIL.
+    fn wait_exited(&self) {
+        if std::thread::current().name() == Some(ALLOCATOR_THREAD) {
+            return;
+        }
+        let mut exited = self.exited.lock().unwrap();
+        while !*exited {
+            exited = self.exit.wait(exited).unwrap();
+        }
+    }
+
+    /// `msg` as a `SafetensorError`, caused by the allocation failure if any. That
+    /// failure is reported once the tensors not taken are released.
+    fn error(&self, py: Python<'_>, e: &LoaderError, msg: String) -> PyErr {
+        let err = SafetensorError::new_err(msg);
+        if let (true, Some(cause)) = (e.is_failure(), self.error.get()) {
+            // the allocator thread releases them before it exits
+            py.detach(|| self.wait_exited());
+            err.set_cause(py, Some(cause.clone_ref(py)));
+        }
+        err
+    }
+}
+
+/// Every loader started in this process, for [`halt_prefetch_loaders`]; `None`
+/// once it ran
+static LIVE_LOADERS: Mutex<Option<Vec<Weak<Background>>>> = Mutex::new(Some(Vec::new()));
+static ATEXIT_HOOK: PyOnceLock<()> = PyOnceLock::new();
+static HOOK_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Registered with `atexit`: no allocator thread may reach for the GIL once the
+/// interpreter finalizes, so stop them, and the workers, before.
+#[pyfunction]
+fn halt_prefetch_loaders(py: Python<'_>) {
+    // a forked child has none of its parent's threads: nothing to halt
+    if std::process::id() != HOOK_PID.load(Ordering::Relaxed) {
+        return;
+    }
+    let live: Vec<_> = LIVE_LOADERS
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for background in live {
+        background.halt(py);
+    }
+}
+
+/// The allocator thread: keeps the destinations [`ALLOC_AHEAD`] bytes ahead of
+/// the read schedule, taking the GIL once per batch. It tops up once the lead
+/// drops below half of that. A failure ends the load and releases the tensors not
+/// taken.
+fn allocate_ahead(background: Arc<Background>, mut alloc: Allocation) {
+    let bg = &*background;
+    let _exited = Exited(bg);
+    let (mut entered, mut failed, mut filling) = (false, false, false);
+    while !alloc.done() {
+        if bg.stop.load(Ordering::Acquire) || bg.feed.stopped() {
+            return;
+        }
+        let scheduled = bg.feed.scheduled();
+        let read = alloc.before[scheduled];
+        let lead = alloc.before[bg.feed.provided()].saturating_sub(read);
+        filling = lead < ALLOC_AHEAD && (filling || lead < ALLOC_AHEAD / 2);
+        if !filling {
+            bg.feed.wait_scheduled(scheduled);
+            continue;
+        }
+        let target = read + ALLOC_AHEAD;
+        let more = Python::attach(|py| {
+            if bg.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            if !entered {
+                // the current stream is per thread
+                entered = true;
+                let set = get_module(py, &TORCH_MODULE).and_then(|torch| {
+                    torch
+                        .getattr(intern!(py, "cuda"))?
+                        .call_method1(intern!(py, "set_stream"), (bg.stream.bind(py),))
+                });
+                if let Err(cause) = set {
+                    let reason = format!("cannot enter the allocating stream: {cause}");
+                    let _ = bg.error.set(cause);
+                    bg.feed.fail(reason);
+                    failed = true;
+                    return false;
+                }
+            }
+            match alloc.batch(py, target) {
+                Ok(dsts) => match bg.feed.provide(dsts, bg.stream_raw) {
+                    Ok(()) => true,
+                    Err((e, dsts)) => {
+                        drop(dsts);
+                        bg.feed.fail(e.to_string()); // no-op once closed
+                        failed = true;
+                        false
+                    }
+                },
+                Err(AllocFailure { reason, cause }) => {
+                    let _ = bg.error.set(cause);
+                    bg.feed.fail(reason);
+                    failed = true;
+                    false
+                }
+            }
+        });
+        if !more {
+            break;
+        }
+    }
+    if failed {
+        // joined without the GIL, dropped attached so torch frees them now
+        let untaken = bg.feed.close();
+        Python::attach(|_| drop(untaken));
+    }
+}
+
+/// Sets [`Background::exited`] however the allocator thread ends, panics included.
+struct Exited<'a>(&'a Background);
+
+impl Drop for Exited<'_> {
+    fn drop(&mut self) {
+        *self.0.exited.lock().unwrap() = true;
+        self.0.exit.notify_all();
+    }
+}
+
+/// Hands `tensor` out on the consumer's current stream, resolved before the take
+/// so it can't fail with the tensor in hand: when that isn't the allocating
+/// stream, torch must not reuse its memory before that stream is done with it.
+fn hand_out(
+    py: Python<'_>,
+    tensor: Py<PyAny>,
+    (current, raw): (PyBound<'_, PyAny>, u64),
+    alloc_stream: u64,
+) -> PyResult<Py<PyAny>> {
+    if raw != alloc_stream {
+        tensor.call_method1(py, intern!(py, "record_stream"), (current,))?;
+    }
+    Ok(tensor)
+}
+
+#[pymethods]
+impl PrefetchLoader {
+    /// The names this loader hands out, in file order. (Not `keys`: a loader is
+    /// not a mapping, each tensor is taken once, and `dict(loader)` must iterate.)
+    pub fn names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn __len__(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Takes `name`'s tensor, waiting if its bytes have not landed yet.
+    ///
+    /// Each tensor can be taken once, by [`Self::take`] or by iterating the
+    /// loader; asking again raises. A tensor planned as a slice comes back as that slice.
+    pub fn take(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let &idx = self.index_map.get(name).ok_or_else(|| {
+            SafetensorError::new_err(format!("tensor {name} is not in the prefetch plan"))
+        })?;
+        let current = current_stream(py, self.device)?;
+        let taken = py.detach(|| self.loader.take_tensor(idx));
+        let tensor = taken.map_err(|e| self.background.error(py, &e, format!("{name}: {e}")))?;
+        hand_out(py, tensor, current, self.alloc_stream)
+    }
+
+    /// `(name, tensor)` pairs as their bytes land, so the order is unspecified;
+    /// tensors already taken are skipped.
+    fn __iter__(slf: PyRef<'_, Self>) -> TensorStream {
+        let iter = slf.loader.iter();
+        let names = slf.names.clone();
+        TensorStream {
+            iter,
+            names,
+            device: slf.device,
+            alloc_stream: slf.alloc_stream,
+            background: slf.background.clone(),
+            _keepalive: Some(Py::from(slf).into_any()),
+        }
+    }
+
+    /// Stops the background load and releases every tensor not taken yet.
+    /// Tensors already handed out keep their memory.
+    pub fn close(&self, py: Python<'_>) {
+        self.background.halt(py);
+        // dropped attached, so torch frees them now
+        let untaken = py.detach(|| self.loader.close());
+        drop(untaken);
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Py<PyAny>,
+        _exc_value: Py<PyAny>,
+        _traceback: Py<PyAny>,
+    ) {
+        self.close(py);
+    }
+}
+
+impl Drop for PrefetchLoader {
+    fn drop(&mut self) {
+        Python::attach(|py| self.close(py));
+    }
+}
+
 struct Open {
     metadata: Metadata,
     offset: usize,
     framework: Framework,
     device: Device,
     storage: Arc<Storage>,
+    /// The open file, for loaders started with [`Open::prefetch`]
+    file: Arc<File>,
 }
 
 impl Open {
@@ -668,12 +1152,11 @@ impl Open {
         device: Option<Device>,
         backend: Backend,
     ) -> PyResult<Self> {
-        let file = File::open(&filename).map_err(|_| {
-            PyFileNotFoundError::new_err(format!(
-                "No such file or directory: {}",
-                filename.display()
-            ))
-        })?;
+        // opening the file and reading its header wait on the filesystem, for long on a
+        // network mount: other Python threads run meanwhile
+        let file = Python::attach(|py| py.detach(|| File::open(&filename)))
+            .map_err(|e| os_error(&e, &filename))?;
+        let file = Arc::new(file);
         let device = device.unwrap_or(Device::Cpu);
         if device != Device::Cpu
             && framework != Framework::Pytorch
@@ -684,11 +1167,16 @@ impl Open {
             )));
         }
 
-        // SAFETY: Mmap is used to prevent allocating in Rust
-        // before making a copy within Python.
-        let buffer = unsafe { MmapOptions::new().map_copy_read_only(&file)? };
-
-        let (n, metadata) = SafeTensors::read_metadata(&buffer).map_err(|e| {
+        let (buffer, header) = Python::attach(|py| {
+            py.detach(|| -> std::io::Result<_> {
+                // SAFETY: Mmap is used to prevent allocating in Rust
+                // before making a copy within Python.
+                let buffer = unsafe { MmapOptions::new().map_copy_read_only(&*file)? };
+                let header = SafeTensors::read_metadata(&buffer);
+                Ok((buffer, header))
+            })
+        })?;
+        let (n, metadata) = header.map_err(|e| {
             SafetensorError::new_err(format!("Error while deserializing header: {e}"))
         })?;
 
@@ -719,7 +1207,8 @@ impl Open {
                 offset,
                 framework,
                 device,
-                storage: Arc::new(Storage::Pread(Arc::new(file))),
+                storage: Arc::new(Storage::Pread(file.clone())),
+                file,
             });
         }
 
@@ -822,6 +1311,7 @@ impl Open {
             framework,
             device,
             storage,
+            file,
         })
     }
 
@@ -830,8 +1320,8 @@ impl Open {
     /// Returns:
     ///     (`Dict[str, str]`):
     ///         The freeform metadata.
-    pub fn metadata(&self) -> Option<HashMap<String, String>> {
-        self.metadata.metadata().clone()
+    pub fn metadata(&self) -> Option<BTreeMap<String, String>> {
+        self.metadata.metadata().clone().map(BTreeMap::from_iter)
     }
 
     /// Returns the names of the tensors in the file.
@@ -852,6 +1342,260 @@ impl Open {
     ///         The name of the tensors contained in that file
     pub fn offset_keys(&self) -> PyResult<Vec<String>> {
         Ok(self.metadata.offset_keys())
+    }
+
+    /// Start loading tensors to the device in the background; see `safe_open.prefetch`.
+    pub fn prefetch(
+        &self,
+        py: Python<'_>,
+        plan: Option<&PyBound<'_, PyDict>>,
+        device: Option<Device>,
+        threads: usize,
+        direct: Option<bool>,
+    ) -> PyResult<PrefetchLoader> {
+        if self.framework != Framework::Pytorch {
+            return Err(SafetensorError::new_err(
+                "prefetch is only compatible with framework=\"pt\"",
+            ));
+        }
+
+        let device = device.unwrap_or_else(|| self.device.clone());
+        let device_idx = match device {
+            Device::Cuda(index) | Device::Anonymous(index) => index as i32,
+            other => {
+                return Err(SafetensorError::new_err(format!(
+                    "prefetch loads to cuda devices, not {other}"
+                )))
+            }
+        };
+        let slices = match plan {
+            Some(plan) => Some(self.parse_plan(plan)?),
+            None => None,
+        };
+
+        let torch = get_module(py, &TORCH_MODULE)?;
+        let mut spans = Vec::new();
+        let mut gathers = Vec::new();
+        let mut sizes = Vec::new();
+        let mut metas = Vec::new();
+        let mut index_map = HashMap::new();
+        for name in self.metadata.offset_keys() {
+            let indexers = match &slices {
+                None => &[][..],
+                Some(slices) => match slices.get(&name) {
+                    None => continue,
+                    Some(indexers) => indexers.as_slice(),
+                },
+            };
+
+            let info = self.metadata.info(&name).ok_or_else(|| {
+                SafetensorError::new_err(format!("File does not contain tensor {name}"))
+            })?;
+
+            // before anything is allocated: F6 has no torch dtype, and older torch
+            // lacks the newest ones
+            let dtype = get_pydtype(torch, info.dtype, false).map_err(|_| {
+                SafetensorError::new_err(format!(
+                    "prefetch cannot hand out dtype {:?}: torch has no matching dtype",
+                    info.dtype
+                ))
+            })?;
+
+            let (start, end) = info.data_offsets;
+            let (read, shape, gather) = if indexers.is_empty() {
+                (0..end - start, info.shape.clone(), None)
+            } else {
+                let layout = slice_layout(info.dtype, &info.shape, indexers).map_err(|e| {
+                    SafetensorError::new_err(match e {
+                        InvalidSlice::SteppedSlice { dim_index } => format!(
+                            "prefetch plan slices must have step 1, got a step on \
+                             dimension {dim_index} of {name}"
+                        ),
+                        InvalidSlice::TooFragmented { .. } => format!(
+                            "invalid prefetch plan slice for {name}: {e}; load the tensor \
+                             whole and index it on the device instead"
+                        ),
+                        e => format!("invalid prefetch plan slice for {name}: {e}"),
+                    })
+                })?;
+                (layout.read, layout.shape, layout.gather)
+            };
+            index_map.insert(name.clone(), spans.len());
+            spans.push(Span {
+                start: start + read.start,
+                end: start + read.end,
+            });
+            sizes.push(gather.as_ref().map_or(read.len(), |g| g.len));
+            gathers.push(gather);
+            metas.push(SpanMeta {
+                name,
+                dtype,
+                storage_shape: torch_storage_shape(info.dtype, &shape)?,
+            });
+        }
+
+        if slices.is_some() && spans.is_empty() {
+            return Err(SafetensorError::new_err("prefetch plan selects no tensors"));
+        }
+
+        // torch allocates the tensors on the stream current here, as the load advances:
+        // the first [`ALLOC_AHEAD`] bytes now, a batch at a time so the workers start on
+        // the first, the rest from the allocator thread
+        let names: Vec<String> = metas.iter().map(|m| m.name.clone()).collect();
+        let loader = Loader::load(
+            self.file.clone(),
+            direct,
+            self.offset,
+            device_idx,
+            threads,
+            spans,
+            gathers,
+        )?;
+        let started = (|| -> PyResult<_> {
+            let (stream, stream_raw) = current_stream(py, device_idx)?;
+            let piece = warm_piece(get_module(py, &TORCH_MODULE)?, device_idx);
+            let mut alloc = Allocation::new(metas, sizes, piece, device_idx);
+            let feed = loader.feed();
+            while !alloc.done() && alloc.before[alloc.next] < ALLOC_AHEAD {
+                let dsts = alloc.batch(py, ALLOC_AHEAD).map_err(|f| f.into_pyerr(py))?;
+                feed.provide(dsts, stream_raw)
+                    .map_err(|(e, _)| PyErr::from(e))?;
+            }
+            ATEXIT_HOOK.get_or_try_init(py, || -> PyResult<()> {
+                HOOK_PID.store(std::process::id(), Ordering::Relaxed);
+                let hook = wrap_pyfunction!(halt_prefetch_loaders, py)?;
+                PyModule::import(py, intern!(py, "atexit"))?
+                    .call_method1(intern!(py, "register"), (hook,))?;
+                Ok(())
+            })?;
+            let background = Arc::new(Background {
+                stop: AtomicBool::new(false),
+                thread: Mutex::new(None),
+                feed,
+                stream: stream.unbind(),
+                stream_raw,
+                error: OnceLock::new(),
+                exited: Mutex::new(alloc.done()),
+                exit: Condvar::new(),
+            });
+            {
+                let mut live = LIVE_LOADERS.lock().unwrap();
+                // a thread started now would outlive the hook into finalization
+                let live = live.as_mut().ok_or_else(|| {
+                    SafetensorError::new_err("cannot prefetch once the interpreter exits")
+                })?;
+                live.retain(|w| w.strong_count() > 0);
+                live.push(Arc::downgrade(&background));
+            }
+            if !alloc.done() {
+                let thread = std::thread::Builder::new()
+                    .name(ALLOCATOR_THREAD.into())
+                    .spawn({
+                        let background = background.clone();
+                        move || allocate_ahead(background, alloc)
+                    })
+                    // the hook may already wait on it
+                    .inspect_err(|_| drop(Exited(&background)))?;
+                *background.thread.lock().unwrap() = Some(thread);
+            }
+            Ok((background, stream_raw))
+        })();
+        let (background, alloc_stream) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                let untaken = py.detach(|| loader.close());
+                drop(untaken);
+                return Err(err);
+            }
+        };
+        Ok(PrefetchLoader {
+            loader,
+            names,
+            index_map,
+            device: device_idx,
+            alloc_stream,
+            background,
+        })
+    }
+
+    /// Parses a prefetch plan into `name -> indexers`, a list per leading
+    /// dimension; none for a whole tensor.
+    fn parse_plan(
+        &self,
+        plan: &PyBound<'_, PyDict>,
+    ) -> PyResult<HashMap<String, Vec<Vec<TensorIndexer>>>> {
+        let mut slices = HashMap::with_capacity(plan.len());
+        for (key, value) in plan.iter() {
+            let name: String = key
+                .extract()
+                .map_err(|_| SafetensorError::new_err("prefetch plan keys must be tensor names"))?;
+
+            let info = self.metadata.info(&name).ok_or_else(|| {
+                SafetensorError::new_err(format!("File does not contain tensor {name}"))
+            })?;
+
+            if value.is_none() {
+                slices.insert(name, vec![]);
+                continue;
+            }
+
+            let invalid = |e: PyErr| {
+                SafetensorError::new_err(format!(
+                    "invalid prefetch plan slice for {name}: {}",
+                    e.value(value.py())
+                ))
+            };
+            // an int or a slice along the first dimension of `shape`
+            let one = |it: &PyBound<'_, PyAny>, shape: &[usize]| -> PyResult<TensorIndexer> {
+                if it.is_instance_of::<PyEllipsis>()
+                    || it.is_instance_of::<PyTuple>()
+                    || it.is_instance_of::<PyList>()
+                {
+                    return Err(SafetensorError::new_err(
+                        "next to a list, entries must be ints, slices or lists of those",
+                    ));
+                }
+                Ok(parse_indexers(it, shape)?.remove(0))
+            };
+            let indexers = match value.cast::<PyTuple>() {
+                Ok(tuple) if tuple.iter().any(|it| it.is_instance_of::<PyList>()) => {
+                    if tuple.len() > info.shape.len() {
+                        return Err(SafetensorError::new_err(format!(
+                            "invalid prefetch plan slice for {name}: {}",
+                            InvalidSlice::TooManySlices
+                        )));
+                    }
+                    tuple
+                        .iter()
+                        .enumerate()
+                        .map(|(dim, item)| match item.cast::<PyList>() {
+                            // an int in a list keeps its dimension, as in numpy
+                            Ok(list) => list
+                                .iter()
+                                .map(|it| match one(&it, &info.shape[dim..])? {
+                                    TensorIndexer::Select(i) => Ok(TensorIndexer::Narrow(
+                                        Bound::Included(i),
+                                        Bound::Excluded(i + 1),
+                                        NonZeroUsize::MIN,
+                                    )),
+                                    ix => Ok(ix),
+                                })
+                                .collect(),
+                            Err(_) => Ok(vec![one(&item, &info.shape[dim..])?]),
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                        .map_err(invalid)?
+                }
+                _ => parse_indexers(&value, &info.shape)
+                    .map_err(invalid)?
+                    .into_iter()
+                    .map(|ix| vec![ix])
+                    .collect(),
+            };
+            slices.insert(name, indexers);
+        }
+
+        Ok(slices)
     }
 
     /// Returns a full tensor
@@ -1256,6 +2000,8 @@ impl Open {
     /// Shared `MTLBuffer`s, parallel-`pread`s into them, and hands them to
     /// torch via DLPack (1x model memory, the MTLBuffer is the destination).
     /// The `mmap` backend uses the sequential loop, reading through the mmap.
+    /// Pytorch on a CUDA device loads through [`Open::prefetch`] when a CUDA
+    /// runtime is loaded.
     pub fn get_tensors(&self) -> PyResult<Py<PyDict>> {
         // The bulk parallel-pread path is gated on the `pread` backend so the
         // `backend` choice is honored: `mmap` falls through to the per-tensor
@@ -1273,6 +2019,20 @@ impl Open {
             if let Storage::Pread(file) = self.storage.as_ref() {
                 return self.get_tensors_mps(file);
             }
+        }
+
+        if self.framework == Framework::Pytorch
+            && matches!(self.device, Device::Cuda(_))
+            && crate::engine::available()
+        {
+            return Python::attach(|py| -> PyResult<Py<PyDict>> {
+                let loader = self.prefetch(py, None, None, GET_TENSORS_THREADS, None)?;
+                let dict = PyDict::new(py);
+                for name in &loader.names {
+                    dict.set_item(name, loader.take(py, name)?)?;
+                }
+                Ok(dict.into())
+            });
         }
 
         Python::attach(|py| -> PyResult<Py<PyDict>> {
@@ -1365,6 +2125,56 @@ impl Open {
             )))
         }
     }
+
+    /// A tensor's header entry.
+    pub fn get_tensor_meta(&self, name: &str) -> PyResult<TensorMeta> {
+        let info = self.metadata.info(name).ok_or_else(|| {
+            SafetensorError::new_err(format!("File does not contain tensor {name}"))
+        })?;
+        Ok(TensorMeta {
+            dtype: info.dtype.to_string(),
+            shape: info.shape.clone(),
+            data_offsets: info.data_offsets,
+        })
+    }
+}
+
+impl From<LoaderError> for PyErr {
+    fn from(value: LoaderError) -> Self {
+        SafetensorError::new_err(value.to_string())
+    }
+}
+
+/// Iterator over a [`PrefetchLoader`]: `(name, tensor)` pairs in readiness
+/// order, each tensor delivered once.
+#[pyclass]
+pub struct TensorStream {
+    iter: TensorIter<Py<PyAny>>,
+    /// per span, aligned with the loader's spans
+    names: Vec<String>,
+    device: i32,
+    alloc_stream: u64,
+    background: Arc<Background>,
+    _keepalive: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl TensorStream {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
+        let current = current_stream(py, self.device)?;
+        match py.detach(|| self.iter.next()) {
+            None => Ok(None),
+            Some(Err(e)) => Err(self.background.error(py, &e, e.to_string())),
+            Some(Ok((idx, tensor))) => {
+                let tensor = hand_out(py, tensor, current, self.alloc_stream)?;
+                Ok(Some((std::mem::take(&mut self.names[idx]), tensor)))
+            }
+        }
+    }
 }
 
 /// Opens a safetensors lazily and returns tensors as asked
@@ -1379,19 +2189,25 @@ impl Open {
 ///
 ///     device (`str`, defaults to `"cpu"`):
 ///         The device on which you want the tensors.
-#[pyclass]
+///
+///     backend (`str`, *keyword-only*, defaults to `"mmap"`):
+///         Storage backend used to serve tensor bytes. `"mmap"` (the default)
+///         memory-maps the file; `"pread"` reads tensor bytes with `pread(2)`.
+///         On Apple-silicon MPS, prefer `"pread"`: it reads straight into
+///         shared `MTLBuffer`s (1x model memory, no page-cache duplication) and
+///         loads a full model several times faster than `"mmap"`.
+#[pyclass(frozen)]
 #[allow(non_camel_case_types)]
 struct safe_open {
-    inner: Option<Open>,
+    /// `None` once closed. Each call works on its own reference, so closing never
+    /// waits for one: the file closes when the last call returns.
+    inner: Mutex<Option<Arc<Open>>>,
 }
 
 impl safe_open {
-    fn inner(&self) -> PyResult<&Open> {
-        let inner = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| SafetensorError::new_err("File is closed".to_string()))?;
-        Ok(inner)
+    fn inner(&self) -> PyResult<Arc<Open>> {
+        let inner = self.inner.lock().unwrap().clone();
+        inner.ok_or_else(|| SafetensorError::new_err("File is closed".to_string()))
     }
 }
 
@@ -1405,8 +2221,78 @@ impl safe_open {
         device: Option<Device>,
         backend: Backend,
     ) -> PyResult<Self> {
-        let inner = Some(Open::new(filename, framework, device, backend)?);
-        Ok(Self { inner })
+        let open = Open::new(filename, framework, device, backend)?;
+        Ok(Self {
+            inner: Mutex::new(Some(Arc::new(open))),
+        })
+    }
+
+    /// Start loading the file's tensors to a CUDA device in the background.
+    ///
+    /// Returns a [`PrefetchLoader`] that hands each tensor out once, by
+    /// [`PrefetchLoader::take`] or by iterating it as `(name, tensor)` pairs in
+    /// readiness order, as tensors torch allocates as the load advances, at most
+    /// about 1 GiB ahead of the reads. The handle itself
+    /// is unchanged: its header queries and [`Self::get_slice`] keep working, and several loaders can be
+    /// started from one handle (for instance one per device). Requires
+    /// `framework="pt"`; works with either backend. Each loader runs `threads`
+    /// reader threads; all loaders in the process share one pinned staging
+    /// pool.
+    ///
+    /// Tensors are allocated on the CUDA stream current at the call, and their copies
+    /// wait for the work queued on that stream when they are allocated. To load
+    /// independently of that work, call `prefetch` under a side stream
+    /// (`with torch.cuda.stream(side):`); torch then keeps a separate cache for it.
+    ///
+    /// Args:
+    ///     plan (`Dict[str, Optional[Any]]`, *optional*):
+    ///         Which tensors to load, and which part of each: keys are tensor
+    ///         names, values `None` for the whole tensor or any index `get_slice`
+    ///         takes (an int, a slice, `...`, or a tuple of those). In a tuple, a
+    ///         dimension's entry can also be a list of ints and slices, kept in
+    ///         order along that dimension (e.g. the two halves of a fused
+    ///         projection); an int in a list keeps its dimension, as in numpy.
+    ///         Tensors absent from the plan are not loaded by this loader.
+    ///         `None` (the default) loads every tensor whole.
+    ///     device (`str` or `int`, *optional*):
+    ///         The CUDA device to load to; defaults to the handle's `device`.
+    ///     threads (`int`, defaults to 16):
+    ///         Reader threads for this loader.
+    ///     direct (`bool`, *optional*):
+    ///         Whether to read the file directly from the disk, bypassing the page
+    ///         cache. Direct reads are faster on fast disks but leave the file
+    ///         uncached for later loads. `None` (the default) reads the parts already
+    ///         cached from the cache and the rest directly; `True` reads everything
+    ///         directly; `False` reads everything through the cache. Filesystems that
+    ///         do not support direct reads always go through the cache.
+    ///
+    /// Raises if a planned tensor has a dtype the installed torch cannot represent
+    /// (F6, F8_E8M0 before torch 2.7, F4 before 2.8), if a slice has a step other
+    /// than 1, if the entries of a dimension overlap or are out of order, if a part
+    /// is too fragmented to load, or if torch can't allocate the first 1 GiB.
+    /// A later allocation failure ends the load: `take` and iteration raise, and the
+    /// tensors not taken are released at once; after any other failure they are
+    /// released at `close`.
+    ///
+    /// Example:
+    /// ```python
+    /// from safetensors import safe_open
+    ///
+    /// with safe_open("model.safetensors", framework="pt") as f:
+    ///     with f.prefetch(device="cuda:0") as loader:
+    ///         for name, tensor in loader:
+    ///             ...
+    /// ```
+    #[pyo3(signature = (plan=None, *, device=None, threads=16, direct=None))]
+    pub fn prefetch(
+        &self,
+        py: Python<'_>,
+        plan: Option<&PyBound<'_, PyDict>>,
+        device: Option<Device>,
+        threads: usize,
+        direct: Option<bool>,
+    ) -> PyResult<PrefetchLoader> {
+        self.inner()?.prefetch(py, plan, device, threads, direct)
     }
 
     /// Return the special non tensor information in the header
@@ -1414,7 +2300,7 @@ impl safe_open {
     /// Returns:
     ///     (`Dict[str, str]`):
     ///         The freeform metadata.
-    pub fn metadata(&self) -> PyResult<Option<HashMap<String, String>>> {
+    pub fn metadata(&self) -> PyResult<Option<BTreeMap<String, String>>> {
         Ok(self.inner()?.metadata())
     }
 
@@ -1425,6 +2311,20 @@ impl safe_open {
     ///         The name of the tensors contained in that file
     pub fn keys(&self) -> PyResult<Vec<String>> {
         self.inner()?.keys()
+    }
+
+    /// Returns a tensor's header entry without reading any data.
+    ///
+    /// Args:
+    ///     name (`str`):
+    ///         The name of the tensor
+    ///
+    /// Returns:
+    ///     (`TensorMeta`):
+    ///         `dtype` (safetensors name, e.g. `"F32"`), `shape` and `data_offsets`
+    ///         as written in the file header.
+    pub fn get_tensor_meta(&self, name: &str) -> PyResult<TensorMeta> {
+        self.inner()?.get_tensor_meta(name)
     }
 
     /// Returns the names of the tensors in the file, ordered by offset.
@@ -1461,7 +2361,8 @@ impl safe_open {
     ///
     /// Equivalent to iterating `offset_keys()` and calling `get_tensor` on
     /// each; for `device="mps"` it instead bulk-allocates Shared MTLBuffers,
-    /// parallel-`pread(2)`s into them, and hands them off via DLPack.
+    /// parallel-`pread(2)`s into them, and hands them off via DLPack. On a CUDA
+    /// device with PyTorch, it loads through `prefetch`.
     ///
     /// Returns:
     ///     (`Dict[str, Tensor]`):
@@ -1504,8 +2405,26 @@ impl safe_open {
     }
 
     /// Exits the context manager
-    pub fn __exit__(&mut self, _exc_type: Py<PyAny>, _exc_value: Py<PyAny>, _traceback: Py<PyAny>) {
-        self.inner = None;
+    pub fn __exit__(&self, _exc_type: Py<PyAny>, _exc_value: Py<PyAny>, _traceback: Py<PyAny>) {
+        // dropped once the lock is released
+        let _open = self.inner.lock().unwrap().take();
+    }
+}
+
+/// A tensor's header entry, as written in the file.
+#[pyclass(frozen, get_all)]
+#[derive(Debug)]
+pub struct TensorMeta {
+    dtype: String,
+    shape: Vec<usize>,
+    /// `(start, end)` of the tensor's bytes within the data section
+    data_offsets: (usize, usize),
+}
+
+#[pymethods]
+impl TensorMeta {
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
     }
 }
 
@@ -1519,6 +2438,9 @@ struct PySafeSlice {
 }
 
 use std::fmt;
+
+use crate::engine::{Feed, Loader, LoaderError, Span, TensorIter};
+
 struct Disp(Vec<TensorIndexer>);
 
 /// Should be more readable that the standard
@@ -2031,7 +2953,7 @@ fn torch_storage_shape(dtype: Dtype, logical_shape: &[usize]) -> PyResult<Vec<us
     let mut shape = logical_shape.to_vec();
     if dtype == Dtype::F4 {
         let n = shape.len();
-        if n == 0 || shape[n - 1] % 2 != 0 {
+        if n == 0 || !shape[n - 1].is_multiple_of(2) {
             return Err(SafetensorError::new_err(format!(
                 "f4_x2 dtype requires the last dim be divisible by 2 in torch: got {logical_shape:?}",
             )));
@@ -2039,6 +2961,21 @@ fn torch_storage_shape(dtype: Dtype, logical_shape: &[usize]) -> PyResult<Vec<us
         shape[n - 1] /= 2;
     }
     Ok(shape)
+}
+
+/// `torch.empty(storage_shape, dtype=dtype, **kwargs)`; sets `dtype` in `kwargs`
+fn torch_empty_cuda(
+    py: Python<'_>,
+    torch: &PyBound<PyModule>,
+    dtype: &Py<PyAny>,
+    storage_shape: &[usize],
+    kwargs: &PyBound<PyDict>,
+) -> PyResult<Py<PyAny>> {
+    let shape: Py<PyAny> = storage_shape.to_vec().into_pyobject(py)?.into();
+    kwargs.set_item(intern!(py, "dtype"), dtype)?;
+    Ok(torch
+        .call_method(intern!(py, "empty"), (shape,), Some(kwargs))?
+        .unbind())
 }
 
 /// Hand a filled `MTLBuffer` to the framework as a tensor via DLPack.
@@ -2072,8 +3009,9 @@ fn mps_tensor_from_buf(
     };
 
     let device = dlpack::metal_device();
-    let capsule = dlpack::to_capsule(py, buf, shape_i64, dl_dtype, device)?;
-    let tensor = ingest_dlpack_mps(py, framework, capsule)?;
+    let tensor = dlpack::to_capsule(py, buf, shape_i64, dl_dtype, device, |capsule| {
+        ingest_dlpack_mps(py, framework, capsule)
+    })?;
 
     if let Some(name) = view_target {
         // Reinterpret uint8 bytes as the actual dtype. Currently torch-only;
@@ -2091,7 +3029,7 @@ fn mps_tensor_from_buf(
 }
 
 /// Whether torch's `from_dlpack` accepts an MPS-device capsule, added in
-/// torch 2.9. We advertise support back to 2.4, so older torch takes the
+/// torch 2.9. We advertise support back to 2.6, so older torch takes the
 /// generic CPU-tensor + `.to("mps")` path instead: correct on every version,
 /// but it copies host->device rather than aliasing the `MTLBuffer`.
 ///
@@ -2137,7 +3075,7 @@ fn torch_supports_mps_dlpack() -> bool {
 fn ingest_dlpack_mps(
     py: Python<'_>,
     framework: &Framework,
-    capsule: Py<PyCapsule>,
+    capsule: &PyBound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
     match framework {
         Framework::Pytorch => {
@@ -2382,6 +3320,28 @@ fn get_pydtype(
     })
 }
 
+/// `err` on `path` as the `OSError` Python raises for it: Python picks
+/// `FileNotFoundError`, `PermissionError` and the like from the error number.
+fn os_error(err: &std::io::Error, path: &std::path::Path) -> PyErr {
+    let Some(errno) = err.raw_os_error() else {
+        return PyOSError::new_err(err.to_string());
+    };
+    let filename = path.as_os_str().to_os_string();
+    // on Windows the number is a system error code, from which Python derives `errno`
+    #[cfg(windows)]
+    return PyOSError::new_err((0, err.to_string(), filename, errno));
+    #[cfg(not(windows))]
+    Python::attach(|py| {
+        let strerror = PyModule::import(py, intern!(py, "os"))
+            .and_then(|os| {
+                os.call_method1(intern!(py, "strerror"), (errno,))?
+                    .extract()
+            })
+            .unwrap_or_else(|_| err.to_string());
+        PyOSError::new_err((errno, strerror, filename))
+    })
+}
+
 pyo3::create_exception!(
     safetensors._safetensors_rust,
     SafetensorError,
@@ -2389,19 +3349,18 @@ pyo3::create_exception!(
     "Custom Python Exception for Safetensor errors."
 );
 
-#[pyclass]
+#[pyclass(frozen)]
 #[allow(non_camel_case_types)]
 struct _safe_open_handle {
-    inner: Option<Open>,
+    /// `None` once closed. Each call works on its own reference, so closing never
+    /// waits for one: the file closes when the last call returns.
+    inner: Mutex<Option<Arc<Open>>>,
 }
 
 impl _safe_open_handle {
-    fn inner(&self) -> PyResult<&Open> {
-        let inner = self
-            .inner
-            .as_ref()
-            .ok_or_else(|| SafetensorError::new_err("File is closed".to_string()))?;
-        Ok(inner)
+    fn inner(&self) -> PyResult<Arc<Open>> {
+        let inner = self.inner.lock().unwrap().clone();
+        inner.ok_or_else(|| SafetensorError::new_err("File is closed".to_string()))
     }
 }
 
@@ -2421,8 +3380,23 @@ impl _safe_open_handle {
             let filename: PathBuf = filename.extract(py)?;
             Ok(filename)
         })?;
-        let inner = Some(Open::new(filename, framework, device, backend)?);
-        Ok(Self { inner })
+        let open = Open::new(filename, framework, device, backend)?;
+        Ok(Self {
+            inner: Mutex::new(Some(Arc::new(open))),
+        })
+    }
+
+    /// See [`safe_open::prefetch`].
+    #[pyo3(signature = (plan=None, *, device=None, threads=16, direct=None))]
+    pub fn prefetch(
+        &self,
+        py: Python<'_>,
+        plan: Option<&PyBound<'_, PyDict>>,
+        device: Option<Device>,
+        threads: usize,
+        direct: Option<bool>,
+    ) -> PyResult<PrefetchLoader> {
+        self.inner()?.prefetch(py, plan, device, threads, direct)
     }
 
     /// Return the special non tensor information in the header
@@ -2430,7 +3404,7 @@ impl _safe_open_handle {
     /// Returns:
     ///     (`Dict[str, str]`):
     ///         The freeform metadata.
-    pub fn metadata(&self) -> PyResult<Option<HashMap<String, String>>> {
+    pub fn metadata(&self) -> PyResult<Option<BTreeMap<String, String>>> {
         Ok(self.inner()?.metadata())
     }
 
@@ -2441,6 +3415,20 @@ impl _safe_open_handle {
     ///         The name of the tensors contained in that file
     pub fn keys(&self) -> PyResult<Vec<String>> {
         self.inner()?.keys()
+    }
+
+    /// Returns a tensor's header entry without reading any data.
+    ///
+    /// Args:
+    ///     name (`str`):
+    ///         The name of the tensor
+    ///
+    /// Returns:
+    ///     (`TensorMeta`):
+    ///         `dtype` (safetensors name, e.g. `"F32"`), `shape` and `data_offsets`
+    ///         as written in the file header. Works on every backend.
+    pub fn get_tensor_meta(&self, name: &str) -> PyResult<TensorMeta> {
+        self.inner()?.get_tensor_meta(name)
     }
 
     /// Returns the names of the tensors in the file, ordered by offset.
@@ -2506,8 +3494,9 @@ impl _safe_open_handle {
     }
 
     /// Exits the context manager
-    pub fn __exit__(&mut self, _exc_type: Py<PyAny>, _exc_value: Py<PyAny>, _traceback: Py<PyAny>) {
-        self.inner = None;
+    pub fn __exit__(&self, _exc_type: Py<PyAny>, _exc_value: Py<PyAny>, _traceback: Py<PyAny>) {
+        // dropped once the lock is released
+        let _open = self.inner.lock().unwrap().take();
     }
 }
 
@@ -2517,7 +3506,11 @@ fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serialize, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_file, m)?)?;
     m.add_function(wrap_pyfunction!(deserialize, m)?)?;
+    m.add_class::<TensorStream>()?;
+    m.add_class::<PrefetchLoader>()?;
     m.add_class::<TensorSpec>()?;
+    m.add_class::<TensorMeta>()?;
+    m.add_class::<PySafeSlice>()?;
     m.add_class::<safe_open>()?;
     m.add_class::<_safe_open_handle>()?;
     m.add("SafetensorError", m.py().get_type::<SafetensorError>())?;
