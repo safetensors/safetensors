@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from safetensors import SafetensorError, TensorSpec, safe_open, serialize
+from safetensors import SafetensorError, TensorSpec, deserialize, safe_open, serialize
 from safetensors.numpy import load, load_file, save, save_file
 from safetensors.torch import _find_shared_tensors
 from safetensors.torch import load_file as load_file_pt
@@ -208,6 +208,15 @@ class WindowsTestCase(unittest.TestCase):
 
 
 class ErrorsTestCase(unittest.TestCase):
+    def test_deserialize_duplicate_tensor_name(self):
+        header = (
+            b'{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},'
+            b'"a":{"dtype":"I8","shape":[1],"data_offsets":[0,1]}}'
+        )
+        data = len(header).to_bytes(8, "little") + header + b"\x01"
+        with self.assertRaisesRegex(SafetensorError, "duplicate key `a`"):
+            deserialize(data)
+
     def test_file_not_found(self):
         with self.assertRaises(FileNotFoundError) as ctx:
             with safe_open("notafile", framework="pt"):
