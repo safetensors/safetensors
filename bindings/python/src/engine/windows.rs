@@ -33,6 +33,10 @@ pub struct Span {
     pub end: usize,
 }
 
+pub fn available() -> bool {
+    false
+}
+
 pub struct Loader<D>(PhantomData<D>);
 
 pub struct Feed<D>(PhantomData<D>);
@@ -75,10 +79,12 @@ impl<D> Feed<D> {
 impl<D> Loader<D> {
     pub fn load(
         _file: Arc<File>,
+        _direct: Option<bool>,
         _in_file_offset: usize,
         _device: i32,
         _threads: usize,
         _spans: Vec<Span>,
+        _gathers: Vec<Option<safetensors::slice::Gather>>,
     ) -> Result<Self, LoaderError> {
         Err(LoaderError)
     }
@@ -91,7 +97,7 @@ impl<D> Loader<D> {
         Err(LoaderError)
     }
 
-    pub fn close(&mut self) -> Vec<D> {
+    pub fn close(&self) -> Vec<D> {
         Vec::new()
     }
 

@@ -37,8 +37,10 @@ cuda_fns! {
     cudaMallocAsync:             fn(*mut *mut c_void, usize, Stream) -> Err,
     cudaFreeAsync:               fn(*mut c_void, Stream) -> Err,
     cudaMemcpyAsync:             fn(*mut c_void, *const c_void, usize, c_int, Stream) -> Err,
+    cudaMemcpy2DAsync:           fn(*mut c_void, usize, *const c_void, usize, usize, usize, c_int, Stream) -> Err,
     cudaStreamCreateWithFlags:   fn(*mut Stream, c_uint) -> Err,
     cudaStreamDestroy:           fn(Stream) -> Err,
+    cudaStreamSynchronize:       fn(Stream) -> Err,
     cudaStreamWaitEvent:         fn(Stream, Event, c_uint) -> Err,
     cudaEventCreateWithFlags:    fn(*mut Event, c_uint) -> Err,
     cudaEventRecord:             fn(Event, Stream) -> Err,
@@ -66,7 +68,14 @@ impl std::fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
+impl From<CudaError> for super::transfer::Error {
+    fn from(value: CudaError) -> Self {
+        Self::Other(Box::new(value))
+    }
+}
+
 type PrimaryCtxGetState = unsafe extern "C" fn(c_int, *mut c_uint, *mut c_int) -> c_int;
+type MemGetAddressRange = unsafe extern "C" fn(*mut c_ulonglong, *mut usize, c_ulonglong) -> c_int;
 // cudaGetDriverEntryPointByVersion (CUDA >= 12.5; the only form left in 13) and
 // cudaGetDriverEntryPoint (11.3 .. 12.x): resolve a driver symbol through the runtime
 type EntryPointByVersion =
@@ -82,6 +91,8 @@ pub struct CudaApi {
     /// context, so that selecting it creates nothing. Required: a runtime that
     /// cannot provide it (< 11.3) is not attached.
     primary_ctx_active: PrimaryCtxGetState,
+    /// The driver's `cuMemGetAddressRange`, if the runtime provides it.
+    mem_range: Option<MemGetAddressRange>,
 }
 
 // SAFETY: immutable fn pointers + CUDA runtime API is thread safe
@@ -108,7 +119,6 @@ impl CudaApi {
         Ok(ptr as *mut u8)
     }
 
-    #[cfg(test)]
     pub fn free_host(&self, ptr: *mut u8) -> Result<(), CudaError> {
         self.check(unsafe { (self.f.cudaFreeHost)(ptr as *mut c_void) })
     }
@@ -143,6 +153,33 @@ impl CudaApi {
         })
     }
 
+    /// `height` rows of `width` bytes from host memory at `src`, rows `src_pitch`
+    /// apart, to device memory at `dst`, rows `dst_pitch` apart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn memcpy2d_h2d_async(
+        &self,
+        dst: u64,
+        dst_pitch: usize,
+        src: *const u8,
+        src_pitch: usize,
+        width: usize,
+        height: usize,
+        s: Stream,
+    ) -> Result<(), CudaError> {
+        self.check(unsafe {
+            (self.f.cudaMemcpy2DAsync)(
+                dst as *mut c_void,
+                dst_pitch,
+                src as *const c_void,
+                src_pitch,
+                width,
+                height,
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+                s,
+            )
+        })
+    }
+
     fn stream_create(&self) -> Result<Stream, CudaError> {
         let mut s = std::ptr::null_mut();
         self.check(unsafe {
@@ -153,6 +190,11 @@ impl CudaApi {
 
     pub fn stream_destroy(&self, s: Stream) -> Result<(), CudaError> {
         self.check(unsafe { (self.f.cudaStreamDestroy)(s) })
+    }
+
+    pub fn stream_sync(&self, s: Stream) -> Result<(), CudaError> {
+        // SAFETY: a runtime call on a stream handle, which the runtime validates
+        self.check(unsafe { (self.f.cudaStreamSynchronize)(s) })
     }
 
     fn event_create(&self) -> Result<Event, CudaError> {
@@ -192,6 +234,13 @@ impl CudaApi {
         self.check(unsafe { (self.f.cudaStreamWaitEvent)(s, e, 0) })
     }
 
+    /// End of the device allocation holding `ptr`, `None` when the driver can't tell.
+    pub fn allocation_end(&self, ptr: u64) -> Option<u64> {
+        let (mut base, mut size) = (0, 0);
+        let found = unsafe { (self.mem_range?)(&mut base, &mut size, ptr) } == 0;
+        found.then_some(base + size as u64)
+    }
+
     pub fn set_device(&self, d: i32) -> Result<(), CudaError> {
         self.check(unsafe { (self.f.cudaSetDevice)(d) })
     }
@@ -214,7 +263,6 @@ impl CudaApi {
         self.set_device(device)?;
         let guard = DeviceGuard {
             api: self,
-            device,
             prev,
             restore,
             _thread_bound: std::marker::PhantomData,
@@ -234,7 +282,6 @@ impl CudaApi {
 /// Restores the caller's current device on drop.
 pub struct DeviceGuard<'a> {
     api: &'a CudaApi,
-    device: i32,
     prev: c_int,
     restore: bool,
     /// `cudaSetDevice` is per-thread state: the guard must be dropped on the
@@ -243,14 +290,6 @@ pub struct DeviceGuard<'a> {
 }
 
 impl DeviceGuard<'_> {
-    pub fn id(&self) -> i32 {
-        self.device
-    }
-
-    pub fn api(&self) -> &CudaApi {
-        self.api
-    }
-
     pub fn stream_create(&self) -> Result<Stream, CudaError> {
         self.api.stream_create()
     }
@@ -346,10 +385,13 @@ pub fn api() -> Option<&'static CudaApi> {
         if primary.is_null() {
             return None;
         }
+        let mem_range = driver_symbol("cuMemGetAddressRange");
         CudaApi {
             f,
             err_str: std::mem::transmute::<*mut c_void, GetErrorString>(p),
             primary_ctx_active: std::mem::transmute::<*mut c_void, PrimaryCtxGetState>(primary),
+            mem_range: (!mem_range.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, MemGetAddressRange>(mem_range)),
         }
     };
     let _ = API.set(api);
