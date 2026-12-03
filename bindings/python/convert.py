@@ -240,7 +240,14 @@ def convert_file(
     for k in loaded:
         pt_tensor = loaded[k]
         sf_tensor = reloaded[k]
-        if not torch.equal(pt_tensor, sf_tensor):
+        if (
+            pt_tensor.dtype != sf_tensor.dtype
+            or pt_tensor.shape != sf_tensor.shape
+            or not torch.equal(
+                pt_tensor.reshape(-1).view(torch.uint8),
+                sf_tensor.reshape(-1).view(torch.uint8),
+            )
+        ):
             raise RuntimeError(f"The output tensors do not match for key {k}")
 
 
