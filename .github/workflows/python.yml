@@ -58,6 +58,9 @@ jobs:
       UV_SYSTEM_PYTHON: 1
       # the default torch for Linux bundles the CUDA libraries
       UV_TORCH_BACKEND: cpu
+      # build the test extension with the dev profile instead of release,
+      # reusing target/debug from clippy and cargo test
+      MATURIN_PEP517_ARGS: "--profile=dev"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
