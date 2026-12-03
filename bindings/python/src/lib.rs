@@ -208,16 +208,32 @@ fn serialize<'b>(
     tensor_dict: HashMap<String, Py<TensorSpec>>,
     metadata: Option<HashMap<String, String>>,
 ) -> PyResult<PyBound<'b, PyBytes>> {
-    let out = py
+    let layout = py
         .detach(|| {
-            safetensors::tensor::serialize(
+            safetensors::tensor::file_layout(
                 tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
                 metadata,
             )
         })
         .map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))?;
-    let pybytes = PyBytes::new(py, &out);
-    Ok(pybytes)
+    let len = layout
+        .header
+        .len()
+        .checked_add(layout.data_len)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| {
+            SafetensorError::new_err("Serialized tensors exceed the Python bytes limit")
+        })?;
+    PyBytes::new_with(py, len, |out| {
+        py.detach(|| {
+            let (header, data) = out.split_at_mut(layout.header.len());
+            header.copy_from_slice(&layout.header);
+            for (name, range) in layout.tensors {
+                data[range].copy_from_slice(&tensor_dict[&name].get().data());
+            }
+        });
+        Ok(())
+    })
 }
 
 /// Serializes raw data into file.
