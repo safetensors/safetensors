@@ -1,11 +1,14 @@
+import multiprocessing
 import os
 import sys
 import tempfile
 import threading
 
 import numpy as np
+import pytest
 import torch
 
+from safetensors import safe_open
 from safetensors.numpy import load_file as load_file_np
 from safetensors.numpy import save_file as save_file_np
 from safetensors.torch import load_file as load_file_pt
@@ -78,3 +81,42 @@ def test_multithreaded_roundtripping_torch():
     }
 
     run_thread_pool(save_worker, threading.Barrier(NUM_THREADS), tensors)
+
+
+def first_mps_slices(path):
+    sys.setswitchinterval(1e-6)
+    f = safe_open(path, framework="pt", device="mps")
+    barrier = threading.Barrier(16)
+
+    def work(i):
+        barrier.wait()
+        assert f.get_slice("a")[i : i + 2].shape == (2, 8)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+    reason="MPS is not available",
+)
+def test_first_mps_slices_from_many_threads():
+    # the first read to MPS in a process checks torch's version once: threads
+    # doing it together used to deadlock about every other run. Only a fresh
+    # process does a first read, and only a child can be killed when it hangs.
+    spawn = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.safetensors")
+        save_file_pt({"a": torch.zeros(32, 8)}, path)
+        for _ in range(4):
+            child = spawn.Process(target=first_mps_slices, args=(path,))
+            child.start()
+            child.join(30)
+            hung = child.is_alive()
+            if hung:
+                child.kill()
+                child.join()
+            assert not hung and child.exitcode == 0
