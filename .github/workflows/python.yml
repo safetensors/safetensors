@@ -79,6 +79,7 @@ jobs:
           architecture: ${{ matrix.version.arch }}
 
       - name: Lint with RustFmt
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -- --check
 
       - name: Lint with Clippy
@@ -115,6 +116,7 @@ jobs:
         shell: bash
 
       - name: Check style
+        if: matrix.os == 'ubuntu-latest'
         run: |
           uv pip install .[quality]
           ruff format --check .
