@@ -1,9 +1,11 @@
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 
 import numpy as np
+import pytest
 import torch
 
 from safetensors.numpy import load_file as load_file_np
@@ -78,3 +80,37 @@ def test_multithreaded_roundtripping_torch():
     }
 
     run_thread_pool(save_worker, threading.Barrier(NUM_THREADS), tensors)
+
+
+FIRST_MPS_SLICES = """
+import sys, threading
+sys.setswitchinterval(1e-6)
+from safetensors import safe_open
+
+f = safe_open(sys.argv[1], framework="pt", device="mps")
+barrier = threading.Barrier(16)
+
+def work(i):
+    barrier.wait()
+    assert f.get_slice("a")[i : i + 2].shape == (2, 8)
+
+threads = [threading.Thread(target=work, args=(i,)) for i in range(16)]
+[t.start() for t in threads]
+[t.join() for t in threads]
+"""
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+    reason="MPS is not available",
+)
+def test_first_mps_slices_from_many_threads():
+    # the first read to MPS in a process checks torch's version once: threads
+    # doing it together used to deadlock about every other run
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.safetensors")
+        save_file_pt({"a": torch.zeros(32, 8)}, path)
+        for _ in range(4):
+            subprocess.run(
+                [sys.executable, "-c", FIRST_MPS_SLICES, path], check=True, timeout=30
+            )

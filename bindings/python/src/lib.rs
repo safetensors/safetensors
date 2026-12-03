@@ -3039,8 +3039,10 @@ fn torch_supports_mps_dlpack() -> bool {
     if let Some(&supported) = TORCH_MPS_DLPACK.get() {
         return supported;
     }
-    *TORCH_MPS_DLPACK.get_or_init(|| {
-        Python::attach(|py| {
+    Python::attach(|py| {
+        // not `get_or_init`: its closure can release the GIL, and a thread that
+        // then waits for the cell while holding the GIL deadlocks with it
+        *TORCH_MPS_DLPACK.get_or_init_py_attached(py, || {
             let Ok(torch) = get_module(py, &TORCH_MODULE) else {
                 return false;
             };
