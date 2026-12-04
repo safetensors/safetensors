@@ -1375,7 +1375,7 @@ impl Open {
 
         let torch = get_module(py, &TORCH_MODULE)?;
         let mut spans = Vec::new();
-        let mut gathers = Vec::new();
+        let mut strided_copies = Vec::new();
         let mut sizes = Vec::new();
         let mut metas = Vec::new();
         let mut index_map = HashMap::new();
@@ -1402,8 +1402,8 @@ impl Open {
             })?;
 
             let (start, end) = info.data_offsets;
-            let (read, shape, gather) = if indexers.is_empty() {
-                (0..end - start, info.shape.clone(), None)
+            let (read, shape, size, strided) = if indexers.is_empty() {
+                (0..end - start, info.shape.clone(), end - start, None)
             } else {
                 let layout = slice_layout(info.dtype, &info.shape, indexers).map_err(|e| {
                     SafetensorError::new_err(match e {
@@ -1418,15 +1418,17 @@ impl Open {
                         e => format!("invalid prefetch plan slice for {name}: {e}"),
                     })
                 })?;
-                (layout.read, layout.shape, layout.gather)
+                let size = layout.len();
+                let strided = (size != layout.read.len()).then_some(layout.copies);
+                (layout.read, layout.shape, size, strided)
             };
             index_map.insert(name.clone(), spans.len());
             spans.push(Span {
                 start: start + read.start,
                 end: start + read.end,
             });
-            sizes.push(gather.as_ref().map_or(read.len(), |g| g.len));
-            gathers.push(gather);
+            sizes.push(size);
+            strided_copies.push(strided);
             metas.push(SpanMeta {
                 name,
                 dtype,
@@ -1449,7 +1451,7 @@ impl Open {
             device_idx,
             threads,
             spans,
-            gathers,
+            strided_copies,
         )?;
         let started = (|| -> PyResult<_> {
             let (stream, stream_raw) = current_stream(py, device_idx)?;

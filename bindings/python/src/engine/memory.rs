@@ -8,8 +8,8 @@
 //! ```
 //!
 //! - spans [`LoadPlan::spans`]: a byte interval of the data section, copied to
-//!   its destination, or, with a [`Gather`], packed into it by the gather's
-//!   strided copies.
+//!   its destination, or packed into it by the strided copies of a
+//!   [`SliceLayout`](safetensors::slice::SliceLayout).
 //! - chunks ([`LoadPlan::chunks`]): at most [`CHUNK_SIZE`](super::transfer::CHUNK_SIZE) of adjacent spans,
 //!   never across a gap. The I/O unit: one read, one slab, one copy per run of
 //!   spans whose destinations are adjacent. `span_chunks` and `chunk_spans` map
@@ -28,7 +28,7 @@ use std::{
 };
 
 use super::transfer::{Error, Fence, Sink, Staged};
-use safetensors::slice::{Gather, StridedCopy};
+use safetensors::slice::StridedCopy;
 
 /// A byte interval `start..end` of the file's data section
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub struct LoadPlan {
     spans: Box<[Span]>,
     /// per span, the copies that pack its bytes into its destination; `None` for
     /// one plain copy
-    gathers: Box<[Option<Gather>]>,
+    strided_copies: Box<[Option<Vec<StridedCopy>>]>,
     /// per span, the `chunks` that carry its bytes; empty for a zero-size span
     span_chunks: Box<[Range<usize>]>,
     /// data section byte interval of each chunk: at most [`CHUNK_SIZE`](super::transfer::CHUNK_SIZE) of
@@ -115,7 +115,7 @@ fn clip(copy: &StridedCopy, window: &Range<usize>) -> [Option<StridedCopy>; 3] {
 impl LoadPlan {
     pub fn new(
         spans: Vec<Span>,
-        gathers: Vec<Option<Gather>>,
+        strided_copies: Vec<Option<Vec<StridedCopy>>>,
         in_file_offset: usize,
         chunk_size: NonZeroUsize,
     ) -> Self {
@@ -125,7 +125,7 @@ impl LoadPlan {
                 && spans.windows(2).all(|w| w[0].end <= w[1].start),
             "spans must be sorted by start and disjoint, each with start <= end"
         );
-        assert_eq!(gathers.len(), spans.len(), "one gather entry per span");
+        assert_eq!(strided_copies.len(), spans.len(), "one entry per span");
 
         let mut chunks: Vec<Range<usize>> = Vec::new();
         let mut chunk_spans: Vec<Range<usize>> = Vec::new();
@@ -156,7 +156,7 @@ impl LoadPlan {
 
         Self {
             spans: spans.into_boxed_slice(),
-            gathers: gathers.into_boxed_slice(),
+            strided_copies: strided_copies.into_boxed_slice(),
             span_chunks: span_chunks.into_boxed_slice(),
             chunks: chunks.into_boxed_slice(),
             chunk_spans: chunk_spans.into_boxed_slice(),
@@ -207,17 +207,12 @@ impl LoadPlan {
             if start >= end {
                 continue;
             }
-            if let Some(gather) = &self.gathers[s] {
+            if let Some(strided) = &self.strided_copies[s] {
                 if let Some(run) = run.take() {
                     copy(plain(run))?;
                 }
                 let window = start - span.start..end - span.start;
-                for piece in gather
-                    .copies
-                    .iter()
-                    .flat_map(|g| clip(g, &window))
-                    .flatten()
-                {
+                for piece in strided.iter().flat_map(|g| clip(g, &window)).flatten() {
                     copy(StridedCopy {
                         src: start - chunk.start + piece.src,
                         dst: dst(s) as usize + piece.dst,
@@ -332,8 +327,8 @@ impl<S> Memory<S> {
     ///
     /// # Safety
     ///
-    /// Each address is valid for writes of its span's bytes (or its gather's
-    /// [`Gather::len`]) in this memory's space, until every copy to it
+    /// Each address is valid for writes of its span's bytes (or the bytes its
+    /// strided copies pack) in this memory's space, until every copy to it
     /// completed: [`Self::wait_landed`] returned for its span, or
     /// [`Self::wait_copies`] once no worker is left.
     pub unsafe fn provide(
@@ -492,7 +487,7 @@ mod tests {
         pool::{tests::heap_pool, Slab},
         transfer::{work, Error, Fence, Plan, Source, Staged},
     };
-    use safetensors::slice::{slice_layout, Gather, StridedCopy, TensorIndexer};
+    use safetensors::slice::{slice_layout, StridedCopy, TensorIndexer};
     use safetensors::Dtype;
 
     fn sp(start: usize, end: usize) -> Span {
@@ -500,8 +495,13 @@ mod tests {
     }
 
     fn plan(spans: Vec<Span>, chunk_size: usize) -> LoadPlan {
-        let gathers = vec![None; spans.len()];
-        let plan = LoadPlan::new(spans, gathers, 0, NonZeroUsize::new(chunk_size).unwrap());
+        let strided_copies = vec![None; spans.len()];
+        let plan = LoadPlan::new(
+            spans,
+            strided_copies,
+            0,
+            NonZeroUsize::new(chunk_size).unwrap(),
+        );
         check_plan(&plan, chunk_size);
         plan
     }
@@ -595,7 +595,7 @@ mod tests {
             }
             let file: Vec<u8> = (0..cursor).map(|_| rng.below(0xAA) as u8).collect();
 
-            let (mut spans, mut gathers, mut dsts) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut spans, mut strided_copies, mut dsts) = (Vec::new(), Vec::new(), Vec::new());
             // destinations back to back or a few bytes apart
             let mut expected = Vec::new();
             for (start, shape, elem) in &layout {
@@ -632,10 +632,10 @@ mod tests {
                 dsts.push(expected.len());
                 expected.extend(bytes);
                 spans.push(sp(start + r.read.start, start + r.read.end));
-                gathers.push(r.gather);
+                strided_copies.push((r.len() != r.read.len()).then_some(r.copies));
             }
             let chunk = 1 + rng.below(48);
-            let plan = LoadPlan::new(spans, gathers, 0, NonZeroUsize::new(chunk).unwrap());
+            let plan = LoadPlan::new(spans, strided_copies, 0, NonZeroUsize::new(chunk).unwrap());
             assert_eq!(
                 land(&plan, &file, &dsts, expected.len()),
                 expected,
@@ -645,21 +645,18 @@ mod tests {
     }
 
     #[test]
-    fn test_gather_rows_cut_by_chunk_edges() {
+    fn test_strided_rows_cut_by_chunk_edges() {
         // columns 2..5 of a 4 x 10 tensor between two plain spans, adjacent in the
         // file and on the device: 7-byte chunks cut its rows, and the plain spans
         // don't join it
-        let g = Gather {
-            copies: vec![StridedCopy {
-                src: 0,
-                dst: 0,
-                width: 3,
-                height: 4,
-                src_pitch: 10,
-                dst_pitch: 3,
-            }],
-            len: 12,
-        };
+        let g = vec![StridedCopy {
+            src: 0,
+            dst: 0,
+            width: 3,
+            height: 4,
+            src_pitch: 10,
+            dst_pitch: 3,
+        }];
         let spans = vec![sp(0, 7), sp(7, 40), sp(40, 45)];
         let plan = LoadPlan::new(
             spans,
@@ -823,10 +820,10 @@ mod tests {
             .map(|d| d.iter().map(|r| TensorIndexer::from(r.clone())).collect())
             .collect();
         let r = slice_layout(Dtype::U16, &[64, 300], &indexers).unwrap();
-        let packed = r.gather.as_ref().unwrap().len;
+        let packed = r.len();
         let plan = LoadPlan::new(
             vec![sp(r.read.start, r.read.end), sp(tensor, tensor + 777)],
-            vec![r.gather, None],
+            vec![Some(r.copies), None],
             offset,
             NonZeroUsize::new(5000).unwrap(),
         );
@@ -887,20 +884,17 @@ mod tests {
     fn test_memory_takes_destinations_as_they_arrive() {
         // a span, a gap, columns of a 4 x 10 tensor, then a span: 7-byte chunks
         // wait for the second batch of destinations
-        let gather = Gather {
-            copies: vec![StridedCopy {
-                src: 0,
-                dst: 0,
-                width: 3,
-                height: 4,
-                src_pitch: 10,
-                dst_pitch: 3,
-            }],
-            len: 12,
-        };
+        let strided = vec![StridedCopy {
+            src: 0,
+            dst: 0,
+            width: 3,
+            height: 4,
+            src_pitch: 10,
+            dst_pitch: 3,
+        }];
         let plan = LoadPlan::new(
             vec![sp(0, 7), sp(12, 45), sp(50, 60)],
-            vec![None, Some(gather), None],
+            vec![None, Some(strided), None],
             0,
             NonZeroUsize::new(7).unwrap(),
         );

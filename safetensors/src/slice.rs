@@ -486,16 +486,6 @@ pub struct StridedCopy {
     pub dst_pitch: usize,
 }
 
-/// The [`StridedCopy`]s that fill a `len`-byte result from [`SliceLayout::read`], each
-/// result byte exactly once.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gather {
-    /// The copies
-    pub copies: Vec<StridedCopy>,
-    /// The result's size in bytes
-    pub len: usize,
-}
-
 /// The bytes of a tensor that a slice reads, and how to arrange them; see [`slice_layout`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceLayout {
@@ -503,11 +493,42 @@ pub struct SliceLayout {
     pub read: Range<usize>,
     /// The result's shape
     pub shape: Vec<usize>,
-    /// `None` when the bytes read are the result
-    pub gather: Option<Gather>,
+    /// The copies that fill the result from [`Self::read`], each result byte exactly
+    /// once: a single one when the bytes read are the result, none when it is empty
+    pub copies: Vec<StridedCopy>,
 }
 
-/// The most [`StridedCopy`]s a [`Gather`] holds; more is [`InvalidSlice::TooFragmented`].
+impl SliceLayout {
+    /// The result's size in bytes
+    pub fn len(&self) -> usize {
+        self.copies.iter().map(|c| c.width * c.height).sum()
+    }
+
+    /// Whether the slice selects nothing
+    pub fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    /// The layout whose result is the bytes read
+    fn contiguous(read: Range<usize>, shape: Vec<usize>) -> Self {
+        let len = read.len();
+        let copy = StridedCopy {
+            src: 0,
+            dst: 0,
+            width: len,
+            height: 1,
+            src_pitch: 0,
+            dst_pitch: 0,
+        };
+        Self {
+            read,
+            shape,
+            copies: if len == 0 { Vec::new() } else { vec![copy] },
+        }
+    }
+}
+
+/// The most [`StridedCopy`]s a [`SliceLayout`] holds; more is [`InvalidSlice::TooFragmented`].
 pub const MAX_SLICE_COPIES: usize = 16_384;
 
 /// Computes the [`SliceLayout`] of a slice of a row-major tensor.
@@ -574,11 +595,7 @@ pub fn slice_layout(
         dims.push((dim, kept));
     }
     if dims.iter().any(|(_, rs)| rs.iter().all(Range::is_empty)) {
-        return Ok(SliceLayout {
-            read: 0..0,
-            shape: result_shape,
-            gather: None,
-        });
+        return Ok(SliceLayout::contiguous(0..0, result_shape));
     }
     // no dimension is empty here, so every offset below is at most the tensor's size in bits
     dims.iter()
@@ -605,19 +622,12 @@ pub fn slice_layout(
     let elem_bits = dtype.bitsize();
     let count = |rs: &[Range<usize>]| rs.iter().map(Range::len).sum::<usize>();
     match dims.as_slice() {
-        [] => {
-            return Ok(SliceLayout {
-                read: 0..byte(elem_bits)?,
-                shape: result_shape,
-                gather: None,
-            })
-        }
+        [] => return Ok(SliceLayout::contiguous(0..byte(elem_bits)?, result_shape)),
         [(_, rs)] if rs.len() == 1 => {
-            return Ok(SliceLayout {
-                read: byte(rs[0].start * elem_bits)?..byte(rs[0].end * elem_bits)?,
-                shape: result_shape,
-                gather: None,
-            })
+            return Ok(SliceLayout::contiguous(
+                byte(rs[0].start * elem_bits)?..byte(rs[0].end * elem_bits)?,
+                result_shape,
+            ))
         }
         _ => {}
     }
@@ -697,21 +707,16 @@ pub fn slice_layout(
         .unwrap_or(0);
     if let [c] = copies.as_slice() {
         if c.height == 1 {
-            return Ok(SliceLayout {
-                read: start..end,
-                shape: result_shape,
-                gather: None,
-            });
+            return Ok(SliceLayout::contiguous(start..end, result_shape));
         }
     }
     for c in &mut copies {
         c.src -= start;
     }
-    let len = byte(compact[0] * count(&dims[0].1))?;
     Ok(SliceLayout {
         read: start..end,
         shape: result_shape,
-        gather: Some(Gather { copies, len }),
+        copies,
     })
 }
 
@@ -736,19 +741,33 @@ mod layout_tests {
     /// Applies `layout` to a source whose byte `i` is `i`.
     fn gathered(layout: &SliceLayout) -> Vec<usize> {
         let read: Vec<usize> = layout.read.clone().collect();
-        match &layout.gather {
-            None => read,
-            Some(g) => {
-                let mut out = vec![usize::MAX; g.len];
-                for c in &g.copies {
-                    for row in 0..c.height {
-                        let (s, d) = (c.src + row * c.src_pitch, c.dst + row * c.dst_pitch);
-                        out[d..d + c.width].copy_from_slice(&read[s..s + c.width]);
-                    }
-                }
-                out
+        let mut out = vec![usize::MAX; layout.len()];
+        for c in &layout.copies {
+            for row in 0..c.height {
+                let (s, d) = (c.src + row * c.src_pitch, c.dst + row * c.dst_pitch);
+                out[d..d + c.width].copy_from_slice(&read[s..s + c.width]);
             }
         }
+        out
+    }
+
+    /// Whether the bytes read are the result, copied at once
+    fn contiguous(layout: &SliceLayout) -> bool {
+        let whole = StridedCopy {
+            src: 0,
+            dst: 0,
+            width: layout.len(),
+            height: 1,
+            src_pitch: 0,
+            dst_pitch: 0,
+        };
+        layout.copies
+            == if layout.is_empty() {
+                vec![]
+            } else {
+                vec![whole]
+            }
+            && layout.len() == layout.read.len()
     }
 
     /// The source bit offsets of the slice's elements, in result order, by enumerating
@@ -810,40 +829,41 @@ mod layout_tests {
     }
 
     #[test]
-    fn whole_tensor_and_row_slices_need_no_gather() {
-        assert_eq!(check(&[6, 5], vec![vec![0..6], vec![0..5]]).gather, None);
+    fn whole_tensor_and_row_slices_are_contiguous() {
+        assert!(contiguous(&check(&[6, 5], vec![vec![0..6], vec![0..5]])));
         let rows = check(&[6, 5], vec![vec![2..4], vec![0..5]]);
-        assert_eq!((rows.read, rows.gather), (10..20, None));
-        assert_eq!(
-            check(&[4, 3, 2], vec![vec![1..3], vec![0..3], vec![0..2]]).gather,
-            None
-        );
+        assert!(contiguous(&rows));
+        assert_eq!(rows.read, 10..20);
+        assert!(contiguous(&check(
+            &[4, 3, 2],
+            vec![vec![1..3], vec![0..3], vec![0..2]]
+        )));
         let part_of_a_row = check(&[6, 5], vec![vec![2..3], vec![1..4]]);
-        assert_eq!((part_of_a_row.read, part_of_a_row.gather), (11..14, None));
+        assert!(contiguous(&part_of_a_row));
+        assert_eq!(part_of_a_row.read, 11..14);
         let r = slice_layout(Dtype::U8, &[6, 5], &[vec![(2..4).into()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (10..20, vec![2, 5], None));
+        assert!(contiguous(&r));
+        assert_eq!((r.read, r.shape), (10..20, vec![2, 5]));
         let r = slice_layout(Dtype::F32, &[], &[]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..4, vec![], None));
+        assert!(contiguous(&r));
+        assert_eq!((r.read, r.shape), (0..4, vec![]));
     }
 
     #[test]
     fn a_column_slice_is_one_strided_copy() {
         let r = check(&[6, 8], vec![vec![0..6], vec![2..5]]);
         assert_eq!(r.read, 2..(5 * 8 + 5));
-        let g = r.gather.unwrap();
-        assert_eq!(g.copies.len(), 1);
+        assert_eq!(r.copies.len(), 1);
         assert_eq!(
-            (g.copies[0].height, g.copies[0].width, g.copies[0].src_pitch),
+            (r.copies[0].height, r.copies[0].width, r.copies[0].src_pitch),
             (6, 3, 8)
         );
     }
 
     #[test]
     fn full_middle_dims_merge_into_one_copy() {
-        let g = check(&[4, 3, 8], vec![vec![0..4], vec![0..3], vec![1..3]])
-            .gather
-            .unwrap();
-        assert_eq!((g.copies.len(), g.copies[0].height), (1, 12));
+        let r = check(&[4, 3, 8], vec![vec![0..4], vec![0..3], vec![1..3]]);
+        assert_eq!((r.copies.len(), r.copies[0].height), (1, 12));
     }
 
     #[test]
@@ -862,10 +882,10 @@ mod layout_tests {
         );
         check(&[7], vec![vec![1..3, 4..6]]);
         // touching ranges merge, so a whole dimension stays whole
-        assert_eq!(
-            check(&[6, 5], vec![vec![0..2, 2..6], vec![0..5]]).gather,
-            None
-        );
+        assert!(contiguous(&check(
+            &[6, 5],
+            vec![vec![0..2, 2..6], vec![0..5]]
+        )));
     }
 
     #[test]
@@ -886,11 +906,11 @@ mod layout_tests {
         let r = check(&[4, 4], vec![vec![1..1], vec![0..4]]);
         assert_eq!((r.read, r.shape), (0..0, vec![0, 4]));
         let r = slice_layout(Dtype::U8, &[5, 0], &[vec![(0..1).into(), (3..4).into()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..0, vec![2, 0], None));
+        assert_eq!((r.read, r.shape, r.copies), (0..0, vec![2, 0], vec![]));
         let reversed =
             TensorIndexer::Narrow(Bound::Included(3), Bound::Excluded(1), NonZeroUsize::MIN);
         let r = slice_layout(Dtype::U8, &[8, 2], &[vec![reversed.clone()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..0, vec![0, 2], None));
+        assert_eq!((r.read, r.shape, r.copies), (0..0, vec![0, 2], vec![]));
         let r = slice_layout(Dtype::U8, &[8, 2], &[vec![(0..2).into(), reversed]]).unwrap();
         assert_eq!((r.read, r.shape), (0..4, vec![2, 2]));
     }
@@ -1022,31 +1042,28 @@ mod layout_tests {
                 Err(e) => panic!("{e:?}"),
             };
             let elements: usize = layout.shape.iter().product();
-            let len = match &layout.gather {
-                None => layout.read.len(),
-                Some(g) => {
-                    let src_end = |c: &StridedCopy| c.src + (c.height - 1) * c.src_pitch + c.width;
-                    let mut rows = Vec::new();
-                    for c in &g.copies {
-                        prop_assert!(c.width > 0 && c.height > 0);
-                        prop_assert!(src_end(c) <= layout.read.len());
-                        rows.extend((0..c.height).map(|r| {
-                            let d = c.dst + r * c.dst_pitch;
-                            d..d + c.width
-                        }));
-                    }
-                    rows.sort_by_key(|r| r.start);
-                    prop_assert!(rows.windows(2).all(|w| w[0].end <= w[1].start));
-                    prop_assert!(rows.last().is_none_or(|r| r.end <= g.len));
-                    prop_assert_eq!(rows.iter().map(Range::len).sum::<usize>(), g.len);
-                    prop_assert!(g.copies.len() <= MAX_SLICE_COPIES);
-                    // `read` is tight
-                    prop_assert_eq!(g.copies.iter().map(|c| c.src).min(), Some(0));
-                    prop_assert_eq!(g.copies.iter().map(src_end).max(), Some(layout.read.len()));
-                    g.len
-                }
-            };
-            prop_assert_eq!(len * 8, elements * bits);
+            let src_end = |c: &StridedCopy| c.src + (c.height - 1) * c.src_pitch + c.width;
+            let mut rows = Vec::new();
+            for c in &layout.copies {
+                prop_assert!(c.width > 0 && c.height > 0);
+                prop_assert!(src_end(c) <= layout.read.len());
+                rows.extend((0..c.height).map(|r| {
+                    let d = c.dst + r * c.dst_pitch;
+                    d..d + c.width
+                }));
+            }
+            rows.sort_by_key(|r| r.start);
+            prop_assert!(rows.windows(2).all(|w| w[0].end <= w[1].start));
+            prop_assert!(rows.last().is_none_or(|r| r.end <= layout.len()));
+            prop_assert_eq!(rows.iter().map(Range::len).sum::<usize>(), layout.len());
+            prop_assert!(layout.copies.len() <= MAX_SLICE_COPIES);
+            // `read` is tight
+            prop_assert_eq!(layout.copies.iter().map(|c| c.src).min().unwrap_or(0), 0);
+            prop_assert_eq!(
+                layout.copies.iter().map(src_end).max().unwrap_or(0),
+                layout.read.len()
+            );
+            prop_assert_eq!(layout.len() * 8, elements * bits);
             let result = gathered(&layout);
             prop_assert_eq!(bits_of(&result), expected_bits(dtype, &shape, &slices));
 
@@ -1060,7 +1077,7 @@ mod layout_tests {
                 if let Some(it) = it {
                     prop_assert_eq!(it.newshape(), layout.shape.clone());
                     let chunks: Vec<&[u8]> = it.collect();
-                    prop_assert_eq!(layout.gather.is_none(), chunks.len() <= 1);
+                    prop_assert_eq!(contiguous(&layout), chunks.len() <= 1);
                     let offsets: Vec<usize> = chunks
                         .iter()
                         .flat_map(|c| {
