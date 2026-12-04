@@ -6,7 +6,7 @@ pub mod tensor;
 /// serialize_to_file only valid in std
 #[cfg(feature = "std")]
 pub use tensor::serialize_to_file;
-pub use tensor::{serialize, Dtype, SafeTensorError, SafeTensors, View};
+pub use tensor::{Dtype, SafeTensorError, SafeTensors, View, serialize};
 
 #[cfg(not(feature = "std"))]
 #[macro_use]
@@ -22,12 +22,12 @@ mod lib {
         pub use alloc::collections::BTreeMap;
         pub use alloc::string::{String, ToString};
         pub use alloc::vec::Vec;
-        pub use hashbrown::{hash_map::Entry, HashMap};
+        pub use hashbrown::{HashMap, hash_map::Entry};
     }
     #[cfg(feature = "std")]
     mod stds {
         pub use std::borrow::Cow;
-        pub use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+        pub use std::collections::{BTreeMap, HashMap, hash_map::Entry};
         pub use std::string::{String, ToString};
         pub use std::vec::Vec;
     }

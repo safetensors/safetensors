@@ -5,7 +5,7 @@ use core::fmt::Display;
 use core::ops::Range;
 use core::str::Utf8Error;
 use serde::de::{MapAccess, Visitor};
-use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 #[cfg(feature = "std")]
 use std::{io::Write, path::Path};
 
@@ -88,8 +88,14 @@ impl Display for SafeTensorError {
                 write!(f, ") can't be created from {n_bytes} bytes")
             }
             MetadataIncompleteBuffer => write!(f, "incomplete metadata, file not fully covered"),
-            ValidationOverflow => write!(f, "overflow computing buffer size from shape and/or element type"),
-            MisalignedSlice => write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid.")
+            ValidationOverflow => write!(
+                f,
+                "overflow computing buffer size from shape and/or element type"
+            ),
+            MisalignedSlice => write!(
+                f,
+                "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."
+            ),
         }
     }
 }
