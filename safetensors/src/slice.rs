@@ -55,10 +55,16 @@ impl Display for InvalidSlice {
                 asked,
                 dim_size,
             } => {
-                write!(f, "index {asked} out of bounds for tensor dimension #{dim_index} of size {dim_size}")
+                write!(
+                    f,
+                    "index {asked} out of bounds for tensor dimension #{dim_index} of size {dim_size}"
+                )
             }
             InvalidSlice::MisalignedSlice => {
-                write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid.")
+                write!(
+                    f,
+                    "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."
+                )
             }
             InvalidSlice::UnorderedRanges { dim_index } => {
                 write!(
@@ -67,10 +73,16 @@ impl Display for InvalidSlice {
                 )
             }
             InvalidSlice::TooFragmented { copies } => {
-                write!(f, "the slice would take {copies} strided copies to gather, more than {MAX_SLICE_COPIES}")
+                write!(
+                    f,
+                    "the slice would take {copies} strided copies to gather, more than {MAX_SLICE_COPIES}"
+                )
             }
             InvalidSlice::SteppedSlice { dim_index } => {
-                write!(f, "the slice of tensor dimension #{dim_index} has a step, which slice layouts do not support")
+                write!(
+                    f,
+                    "the slice of tensor dimension #{dim_index} has a step, which slice layouts do not support"
+                )
             }
             InvalidSlice::ShapeOverflow => {
                 write!(f, "the size of the tensor in bits overflows usize")
@@ -627,7 +639,7 @@ pub fn slice_layout(
             return Ok(SliceLayout::contiguous(
                 byte(rs[0].start * elem_bits)?..byte(rs[0].end * elem_bits)?,
                 result_shape,
-            ))
+            ));
         }
         _ => {}
     }
@@ -960,12 +972,14 @@ mod layout_tests {
             slice_layout(u8, &[4, 8], &[vec![(0..4).into()], vec![by2]]),
             Err(InvalidSlice::SteppedSlice { dim_index: 1 })
         );
-        assert!(slice_layout(
-            Dtype::F4,
-            &[4, 8],
-            &[vec![(0..4).into()], vec![(2..6).into()]]
-        )
-        .is_ok());
+        assert!(
+            slice_layout(
+                Dtype::F4,
+                &[4, 8],
+                &[vec![(0..4).into()], vec![(2..6).into()]]
+            )
+            .is_ok()
+        );
         assert_eq!(
             slice_layout(
                 Dtype::F4,
@@ -1244,16 +1258,18 @@ mod tests {
         assert_eq!(iterator.next(), Some(&data[0..24]));
         assert_eq!(iterator.next(), None);
 
-        assert!(SliceIterator::new(
-            &attn_0,
-            &[
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-            ],
-        )
-        .is_err(),);
+        assert!(
+            SliceIterator::new(
+                &attn_0,
+                &[
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                ],
+            )
+            .is_err(),
+        );
     }
 
     #[test]
