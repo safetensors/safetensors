@@ -9,25 +9,25 @@ mod engine;
 
 use core::slice;
 use memmap2::{Mmap, MmapOptions};
+use pyo3::Bound as PyBound;
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyException, PyOSError};
 use pyo3::prelude::*;
 use pyo3::sync::{OnceLockExt, PyOnceLock};
 use pyo3::types::IntoPyDict;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyList, PySlice, PyTuple};
-use pyo3::Bound as PyBound;
-use pyo3::{intern, PyErr};
-use safetensors::slice::{slice_layout, InvalidSlice, TensorIndexer};
-use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
+use pyo3::{PyErr, intern};
 use safetensors::View;
+use safetensors::slice::{InvalidSlice, TensorIndexer, slice_layout};
+use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -868,7 +868,7 @@ impl Allocation {
                             meta.name, self.device
                         ),
                         cause,
-                    })
+                    });
                 }
             }
             self.next += 1;
@@ -1365,7 +1365,7 @@ impl Open {
             other => {
                 return Err(SafetensorError::new_err(format!(
                     "prefetch loads to cuda devices, not {other}"
-                )))
+                )));
             }
         };
         let slices = match plan {
@@ -1628,10 +1628,8 @@ impl Open {
         // but the destination + transfer step are identical.
         // TODO: investigate the equivalent for Paddle + GPU using
         // `paddle.empty(..., pin_memory=True)` once we have hardware to test.
-        if self.framework == Framework::Pytorch {
-            if let Device::Cuda(_) = self.device {
-                return self.get_tensor_pinned_cuda(name, info);
-            }
+        if self.framework == Framework::Pytorch && matches!(self.device, Device::Cuda(_)) {
+            return self.get_tensor_pinned_cuda(name, info);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1674,8 +1672,8 @@ impl Open {
                         let n = shape.len();
                         if shape[n - 1] % 2 != 0 {
                             return Err(SafetensorError::new_err(format!(
-                        "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
-                                )));
+                                "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
+                            )));
                         }
                         shape[n - 1] /= 2;
                     }
@@ -1765,8 +1763,8 @@ impl Open {
                         let n = shape.len();
                         if shape[n - 1] % 2 != 0 {
                             return Err(SafetensorError::new_err(format!(
-                    "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
-                )));
+                                "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
+                            )));
                         }
                         shape[n - 1] /= 2;
                     }
@@ -2017,10 +2015,9 @@ impl Open {
                 .tensors()
                 .values()
                 .all(|info| dlpack::torch_mps_compatible(info.dtype))
+            && let Storage::Pread(file) = self.storage.as_ref()
         {
-            if let Storage::Pread(file) = self.storage.as_ref() {
-                return self.get_tensors_mps(file);
-            }
+            return self.get_tensors_mps(file);
         }
 
         if self.framework == Framework::Pytorch
@@ -3250,10 +3247,9 @@ fn create_tensor<'a>(
                     device.clone().into_pyobject(py)?.into()
                 };
                 let kwargs = [(intern!(py, "place"), device)].into_py_dict(py)?;
-                let tensor = module
+                module
                     .getattr(intern!(py, "to_tensor"))?
-                    .call((tensor,), Some(&kwargs))?;
-                tensor
+                    .call((tensor,), Some(&kwargs))?
             }
             Framework::Pytorch => {
                 if device != &Device::Cpu {
@@ -3315,7 +3311,7 @@ fn get_pydtype(
             dtype => {
                 return Err(SafetensorError::new_err(format!(
                     "Dtype not understood: {dtype}"
-                )))
+                )));
             }
         };
         Ok(dtype)

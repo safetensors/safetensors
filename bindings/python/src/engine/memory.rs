@@ -21,8 +21,8 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -222,15 +222,16 @@ impl LoadPlan {
                 continue;
             }
             let dst = dst(s) + (start - span.start) as u64;
-            if let Some((d0, at, len, limit)) = run.as_mut() {
-                if *at + *len == start && *d0 + *len as u64 == dst {
-                    if *limit == 0 {
-                        *limit = allocation_end(*d0).unwrap_or(dst);
-                    }
-                    if dst + (end - start) as u64 <= *limit {
-                        *len += end - start;
-                        continue;
-                    }
+            if let Some((d0, at, len, limit)) = run.as_mut()
+                && *at + *len == start
+                && *d0 + *len as u64 == dst
+            {
+                if *limit == 0 {
+                    *limit = allocation_end(*d0).unwrap_or(dst);
+                }
+                if dst + (end - start) as u64 <= *limit {
+                    *len += end - start;
+                    continue;
                 }
             }
             if let Some(run) = run.replace((dst, start, end - start, 0)) {
@@ -429,11 +430,11 @@ impl<S: Scatter> Sink for Memory<S> {
         // host-side: a pending copy would hold its slab and stall other loaders
         let mut last: Option<&Arc<dyn Fence>> = None;
         for s in spans {
-            if let Some(ready) = &self.dest(s).ready {
-                if !last.is_some_and(|l| Arc::ptr_eq(l, ready)) {
-                    ready.wait()?;
-                    last = Some(ready);
-                }
+            if let Some(ready) = &self.dest(s).ready
+                && !last.is_some_and(|l| Arc::ptr_eq(l, ready))
+            {
+                ready.wait()?;
+                last = Some(ready);
             }
         }
         Ok(())
@@ -476,19 +477,19 @@ mod tests {
     use super::{LoadPlan, Memory, Scatter, Span};
     #[cfg(target_os = "linux")]
     use crate::engine::file::{
-        tests::{evict, random_file},
         DirectFile,
+        tests::{evict, random_file},
     };
     use crate::engine::{
-        file::tests::{slab_buf, Rng},
+        file::tests::{Rng, slab_buf},
         pool::SLAB_SIZE,
     };
     use crate::engine::{
-        pool::{tests::heap_pool, Slab},
-        transfer::{work, Error, Fence, Plan, Source, Staged},
+        pool::{Slab, tests::heap_pool},
+        transfer::{Error, Fence, Plan, Source, Staged, work},
     };
-    use safetensors::slice::{slice_layout, StridedCopy, TensorIndexer};
     use safetensors::Dtype;
+    use safetensors::slice::{StridedCopy, TensorIndexer, slice_layout};
 
     fn sp(start: usize, end: usize) -> Span {
         Span { start, end }

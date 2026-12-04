@@ -1,8 +1,8 @@
 //! DLPack v0 producer + Python capsule wrapping.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dlpark::ffi::{DLDataType, DLDataTypeCode, DLDevice, DLManagedTensor};
 use dlpark::legacy;
