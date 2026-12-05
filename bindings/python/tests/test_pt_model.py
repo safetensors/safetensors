@@ -1,5 +1,7 @@
 import copy
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
@@ -187,6 +189,22 @@ class TorchModelTestCase(unittest.TestCase):
         state_dict = model.state_dict()
         for k, v in model2.state_dict().items():
             torch.testing.assert_close(v, state_dict[k])
+
+    def test_load_shared_batchnorm(self):
+        model = torch.nn.ModuleDict({"encoder": torch.nn.BatchNorm1d(4)})
+        model["prior"] = model["encoder"]
+        model["encoder"].num_batches_tracked.fill_(7)
+        loaded = copy.deepcopy(model)
+        loaded["encoder"].num_batches_tracked.zero_()
+
+        with TemporaryDirectory() as directory:
+            filename = Path(directory) / "model.safetensors"
+            save_model(model, filename)
+            load_model(loaded, filename)
+
+        torch.testing.assert_close(
+            loaded["encoder"].num_batches_tracked, model["encoder"].num_batches_tracked
+        )
 
     def test_workaround_works_with_different_on_file_names(self):
         model = Model()
