@@ -236,16 +236,19 @@ where
 
     let mut tensors: Vec<V> = Vec::with_capacity(data.len());
     let mut hmetadata = Vec::with_capacity(data.len());
-    let mut offset = 0;
+    let mut offset: usize = 0;
 
     for (name, tensor) in data {
         let n = tensor.data_len();
+        let end = offset
+            .checked_add(n)
+            .ok_or(SafeTensorError::ValidationOverflow)?;
         let tensor_info = TensorInfo {
             dtype: tensor.dtype(),
             shape: tensor.shape().to_vec(),
-            data_offsets: (offset, offset + n),
+            data_offsets: (offset, end),
         };
-        offset += n;
+        offset = end;
         hmetadata.push((name.to_string(), tensor_info));
         tensors.push(tensor);
     }
@@ -291,7 +294,10 @@ pub fn serialize<
         tensors,
     ) = prepare(data, data_info)?;
 
-    let expected_size = N_LEN + header_bytes.len() + offset;
+    let expected_size = N_LEN
+        .checked_add(header_bytes.len())
+        .and_then(|s| s.checked_add(offset))
+        .ok_or(SafeTensorError::ValidationOverflow)?;
     let mut buffer: Vec<u8> = Vec::with_capacity(expected_size);
     buffer.extend(n.to_le_bytes());
     buffer.extend(header_bytes);
@@ -491,7 +497,7 @@ impl<'data> SafeTensors<'data> {
             serde_json::from_str(string).map_err(SafeTensorError::InvalidHeaderDeserialization)?;
         let metadata: Metadata = metadata.try_into()?;
         let buffer_end = metadata.data_len();
-        if buffer_end + N_LEN + n != buffer_len {
+        if buffer_end.checked_add(stop) != Some(buffer_len) {
             return Err(SafeTensorError::MetadataIncompleteBuffer);
         }
 
@@ -748,22 +754,7 @@ impl Metadata {
 
             start = e;
 
-            // Bound non-zero dims even when a zero dim makes the tensor empty:
-            // consumers still derive strides from them.
-            let nbits = info
-                .shape
-                .iter()
-                .filter(|&&d| d != 0)
-                .try_fold(info.dtype.bitsize(), |acc, &d| acc.checked_mul(d))
-                .ok_or(SafeTensorError::ValidationOverflow)?;
-            let nbits = if info.shape.contains(&0) { 0 } else { nbits };
-
-            if nbits % 8 != 0 {
-                return Err(SafeTensorError::MisalignedSlice);
-            }
-            let size = nbits
-                .checked_div(8)
-                .ok_or(SafeTensorError::ValidationOverflow)?;
+            let size = validate_tensor_size(info.dtype, &info.shape)?;
 
             if e - s != size {
                 return Err(SafeTensorError::TensorInvalidInfo);
@@ -854,6 +845,22 @@ impl View for TensorView<'_> {
     }
 }
 
+fn validate_tensor_size(dtype: Dtype, shape: &[usize]) -> Result<usize, SafeTensorError> {
+    // Bound non-zero dims even when a zero dim makes the tensor empty:
+    // consumers still derive strides from them.
+    let nbits = shape
+        .iter()
+        .filter(|&&d| d != 0)
+        .try_fold(dtype.bitsize(), |acc, &d| acc.checked_mul(d))
+        .ok_or(SafeTensorError::ValidationOverflow)?;
+    let nbits = if shape.contains(&0) { 0 } else { nbits };
+
+    if nbits % 8 != 0 {
+        return Err(SafeTensorError::MisalignedSlice);
+    }
+    Ok(nbits / 8)
+}
+
 impl<'data> TensorView<'data> {
     /// Create new tensor view
     pub fn new(
@@ -861,15 +868,7 @@ impl<'data> TensorView<'data> {
         shape: Vec<usize>,
         data: &'data [u8],
     ) -> Result<Self, SafeTensorError> {
-        let n_elements: usize = shape.iter().product();
-
-        let nbits = n_elements * dtype.bitsize();
-        if nbits % 8 != 0 {
-            return Err(SafeTensorError::MisalignedSlice);
-        }
-        let size = nbits
-            .checked_div(8)
-            .ok_or(SafeTensorError::ValidationOverflow)?;
+        let size = validate_tensor_size(dtype, &shape)?;
 
         if data.len() != size {
             Err(SafeTensorError::InvalidTensorView(dtype, shape, data.len()))
@@ -1765,6 +1764,91 @@ mod tests {
         serialized.extend_from_slice(header);
         assert!(matches!(
             SafeTensors::deserialize(&serialized),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+    }
+
+    #[test]
+    fn test_read_metadata_buffer_end_overflow() {
+        // Each F64 tensor's size fits in usize, while 8 contiguous tensors push
+        // `metadata.data_len()` close enough to `usize::MAX` that adding the
+        // header size (`N_LEN + n`) overflows `usize`.
+        let elem_count = usize::MAX / Dtype::F64.bitsize();
+        let tensor_bytes = elem_count * (Dtype::F64.bitsize() / 8);
+        let mut entries = Vec::with_capacity(8);
+        let mut start = 0usize;
+        for i in 0..8 {
+            let end = start + tensor_bytes;
+            entries.push(format!(
+                r#""t{i}":{{"dtype":"F64","shape":[{elem_count}],"data_offsets":[{start},{end}]}}"#
+            ));
+            start = end;
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let mut serialized = (header.len() as u64).to_le_bytes().to_vec();
+        serialized.extend_from_slice(header.as_bytes());
+        assert!(matches!(
+            SafeTensors::deserialize(&serialized),
+            Err(SafeTensorError::MetadataIncompleteBuffer)
+        ));
+    }
+
+    #[test]
+    fn test_tensor_view_new_overflow() {
+        // Shape product overflows `usize` (wraps to 0 in release builds).
+        assert!(matches!(
+            TensorView::new(Dtype::U8, vec![usize::MAX / 2 + 1, 2], &[]),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+        // `n_elements * dtype.bitsize()` overflows `usize` (wraps to 0 in release builds).
+        assert!(matches!(
+            TensorView::new(Dtype::U8, vec![usize::MAX / 8 + 1], &[]),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+        // Non-zero dims overflow even when a zero dim makes the tensor empty,
+        // matching `Metadata::validate`.
+        assert!(matches!(
+            TensorView::new(Dtype::F32, vec![0, usize::MAX / 2, 4], &[]),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+    }
+
+    #[test]
+    fn test_prepare_offset_overflow() {
+        struct HugeLenView {
+            shape: Vec<usize>,
+            data_len: usize,
+        }
+        impl View for HugeLenView {
+            fn dtype(&self) -> Dtype {
+                Dtype::F64
+            }
+            fn shape(&self) -> &[usize] {
+                &self.shape
+            }
+            fn data(&self) -> Cow<'_, [u8]> {
+                unreachable!("file_layout must not read tensor data")
+            }
+            fn data_len(&self) -> usize {
+                self.data_len
+            }
+        }
+        let elem_count = usize::MAX / Dtype::F64.bitsize();
+        let tensor_bytes = elem_count * (Dtype::F64.bitsize() / 8);
+        // 9 tensors of `tensor_bytes` (~usize::MAX / 8) exceed `usize::MAX`.
+        let tensors: Vec<_> = (0..9)
+            .map(|i| {
+                (
+                    format!("t{i}"),
+                    HugeLenView {
+                        shape: vec![elem_count],
+                        data_len: tensor_bytes,
+                    },
+                )
+            })
+            .collect();
+        assert!(matches!(
+            file_layout(tensors, None),
             Err(SafeTensorError::ValidationOverflow)
         ));
     }
