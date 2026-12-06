@@ -49,6 +49,8 @@ pub enum SafeTensorError {
     /// For smaller than 1 byte dtypes, some slices will happen outside of the byte boundary, some special care has to be taken
     /// and standard functions will fail
     MisalignedSlice,
+    /// A tensor name is invalid (for example, the reserved `__metadata__` header key).
+    InvalidTensorName(String),
 }
 
 #[cfg(feature = "std")]
@@ -89,7 +91,8 @@ impl Display for SafeTensorError {
             }
             MetadataIncompleteBuffer => write!(f, "incomplete metadata, file not fully covered"),
             ValidationOverflow => write!(f, "overflow computing buffer size from shape and/or element type"),
-            MisalignedSlice => write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid.")
+            MisalignedSlice => write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."),
+            InvalidTensorName(name) => write!(f, "invalid tensor name `{name}`: reserved by the safetensors format"),
         }
     }
 }
@@ -714,19 +717,19 @@ impl Metadata {
         tensors: Vec<(String, TensorInfo)>,
     ) -> Result<Self, SafeTensorError> {
         let mut index_map = HashMap::with_capacity(tensors.len());
+        let mut tensor_infos = Vec::with_capacity(tensors.len());
 
-        let tensors: Vec<_> = tensors
-            .into_iter()
-            .enumerate()
-            .map(|(index, (k, tensor))| {
-                index_map.insert(k, index);
-                tensor
-            })
-            .collect();
+        for (index, (k, tensor)) in tensors.into_iter().enumerate() {
+            if k == "__metadata__" {
+                return Err(SafeTensorError::InvalidTensorName(k));
+            }
+            index_map.insert(k, index);
+            tensor_infos.push(tensor);
+        }
 
         let metadata = Self {
             metadata,
-            tensors,
+            tensors: tensor_infos,
             index_map,
         };
         metadata.validate()?;
@@ -1872,5 +1875,31 @@ mod tests {
     #[test]
     fn test_layout_no_tensors() {
         check_layout(&[], None);
+    }
+
+    #[test]
+    fn test_serialize_rejects_reserved_metadata_name() {
+        static DATA: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let view = TensorView::new(Dtype::I32, vec![2], &DATA).unwrap();
+        let err = serialize([("__metadata__", view.clone())], None).unwrap_err();
+        assert!(matches!(err, SafeTensorError::InvalidTensorName(ref n) if n == "__metadata__"));
+
+        let layout_err =
+            file_layout([("__metadata__", NoDataView(view.clone()))], None).unwrap_err();
+        assert!(
+            matches!(layout_err, SafeTensorError::InvalidTensorName(ref n) if n == "__metadata__")
+        );
+
+        #[cfg(feature = "std")]
+        {
+            let path =
+                std::env::temp_dir().join("safetensors_reserved_metadata_name_test.safetensors");
+            let _ = std::fs::remove_file(&path);
+            let file_err = serialize_to_file([("__metadata__", view)], None, &path).unwrap_err();
+            assert!(
+                matches!(file_err, SafeTensorError::InvalidTensorName(ref n) if n == "__metadata__")
+            );
+            assert!(!path.exists());
+        }
     }
 }

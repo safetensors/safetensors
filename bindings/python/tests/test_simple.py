@@ -480,3 +480,17 @@ class ReadmeTestCase(unittest.TestCase):
                 tensor = slice_[index]
                 self.assertEqual(tensor.shape, A[index].shape, index)
                 self.assertTrue(np.array_equal(tensor, A[index]), index)
+
+    def test_reserved_metadata_tensor_name_rejected(self):
+        arr = np.array([1, 2], dtype=np.int32)
+        with self.assertRaises(SafetensorError) as cm:
+            save({"__metadata__": arr})
+        self.assertIn("__metadata__", str(cm.exception))
+
+        filename = f"./reserved_metadata_{threading.get_ident()}.safetensors"
+        if os.path.exists(filename):
+            os.remove(filename)
+        with self.assertRaises(SafetensorError) as cm:
+            save_file({"__metadata__": arr}, filename)
+        self.assertIn("__metadata__", str(cm.exception))
+        self.assertFalse(os.path.exists(filename))
