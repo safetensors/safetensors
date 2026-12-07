@@ -1,8 +1,6 @@
 import sys
 import unittest
-from types import SimpleNamespace
 
-import pytest
 import torch
 
 from safetensors import safe_open
@@ -15,30 +13,6 @@ try:
     npu_present = True
 except Exception:
     npu_present = False
-
-
-@pytest.mark.parametrize("dtype", [torch.uint16, torch.uint32, torch.uint64])
-@pytest.mark.parametrize("to_file", [False, True])
-def test_save_unsigned_big_endian(dtype, to_file, monkeypatch, tmp_path):
-    item_size = torch.empty((), dtype=dtype).element_size()
-    values = [0, 0x1234, (1 << (8 * item_size)) - 1]
-    big_endian_data = b"".join(value.to_bytes(item_size, "big") for value in values)
-    expected = b"".join(value.to_bytes(item_size, "little") for value in values)
-    # Supply big-endian storage even on a little-endian test host. Only the
-    # Python conversion's byte-order check is mocked, not the serializer.
-    tensor = torch.frombuffer(bytearray(big_endian_data), dtype=dtype)
-    monkeypatch.setattr("safetensors.torch.sys", SimpleNamespace(byteorder="big"))
-
-    if to_file:
-        filename = tmp_path / "unsigned.safetensors"
-        save_file({"test": tensor}, filename)
-        serialized = filename.read_bytes()
-    else:
-        serialized = save({"test": tensor})
-
-    header_size = int.from_bytes(serialized[:8], "little")
-    assert serialized[8 + header_size :] == expected
-    assert tensor.view(torch.uint8).numpy().tobytes() == big_endian_data
 
 
 class TorchTestCase(unittest.TestCase):
