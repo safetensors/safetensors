@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     file::DIRECT_ALIGN,
-    transfer::{Error, Fence, CHUNK_SIZE},
+    transfer::{CHUNK_SIZE, Error, Fence},
 };
 
 /// A chunk's superset aligned to [`DIRECT_ALIGN`] fits in a slab
@@ -144,8 +144,8 @@ impl SlabPool {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     };
 
     use super::{Backing, SlabPool};
