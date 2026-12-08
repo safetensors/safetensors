@@ -2,6 +2,17 @@ name: Python
 
 on:
   pull_request:
+    paths:
+      - "safetensors/**"
+      - "bindings/python/**"
+      - "README.md"
+      - "Dockerfile.s390x.test"
+      - ".dockerignore"
+      - ".github/workflows/python.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   build_and_test:
@@ -13,7 +24,7 @@ jobs:
         # Lowest and highest, no version specified so that
         # new releases get automatically tested against
         version: [
-          {torch: torch==2.5, python: "3.10", arch: "x64", numpy: numpy},
+          {torch: torch==2.6, python: "3.11", arch: "x64", numpy: numpy},
           {torch: torch, python: "3.13", arch: "x64", numpy: numpy}
         ]
         include:
@@ -28,12 +39,6 @@ jobs:
               python: "3.14"
               numpy: numpy
               arch: "x64-freethreaded"
-          - os: macos-15-intel
-            version:
-              torch: torch
-              numpy: "numpy==1.26"
-              python: "3.10"
-              arch: "x64"
           - os: macos-latest
             version:
               torch: torch
@@ -49,6 +54,13 @@ jobs:
     defaults:
       run:
         working-directory: ./bindings/python
+    env:
+      UV_SYSTEM_PYTHON: 1
+      # the default torch for Linux bundles the CUDA libraries
+      UV_TORCH_BACKEND: cpu
+      # build the test extension with the dev profile instead of release,
+      # reusing target/debug from clippy and cargo test
+      MATURIN_PEP517_ARGS: "--profile=dev"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -70,81 +82,70 @@ jobs:
           architecture: ${{ matrix.version.arch }}
 
       - name: Lint with RustFmt
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -- --check
 
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Install (torch)
-        if: matrix.os != 'windows-11-arm'
         run: |
-          pip install ${{ matrix.version.numpy }}
-          pip install ${{ matrix.version.torch }}
+          pip install uv
+          uv pip install ${{ matrix.version.numpy }} ${{ matrix.version.torch }}
         shell: bash
-
-      - name: Install (torch windows arm64)
-        if: matrix.os == 'windows-11-arm'
-        run: |
-          pip install ${{ matrix.version.numpy }}
-          pip install ${{ matrix.version.torch }} --index-url https://download.pytorch.org/whl/cpu
-        shell: bash
-
-      - name: Install (hdf5 non windows)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install libhdf5-dev
 
       - name: Install (tensorflow)
         if: matrix.version.arch != 'x64-freethreaded' && matrix.os != 'windows-11-arm'
         run: |
-          pip install ".[${{ matrix.version.python == '3.14' && 'tf-nightly' || 'tensorflow' }}]"
-          # XXX: I assume this is still the case for 3.10
+          uv pip install ".[${{ matrix.version.python == '3.14' && 'tf-nightly' || 'tensorflow' }}]"
+          # XXX: I assume this is still the case for 3.11
           # Force reinstall of numpy, tensorflow uses numpy 2 even on 3.9
-          pip install ${{ matrix.version.numpy }}
+          uv pip install ${{ matrix.version.numpy }}
         shell: bash
 
       - name: Install (jax, flax)
-        if: runner.os != 'Windows'
+        # flax pulls grpcio, which has no free-threaded wheel
+        if: runner.os != 'Windows' && matrix.version.arch != 'x64-freethreaded'
         # resolve jax together with the matrix numpy pin: ml_dtypes>=0.6 needs
         # numpy 2 and would otherwise upgrade it under a numpy-1 torch
         run:
-          pip install .[jax] ${{ matrix.version.numpy }}
+          uv pip install .[jax] ${{ matrix.version.numpy }}
         shell: bash
 
       - name: Install (mlx)
         if: matrix.os == 'macos-latest'
         run: |
-          pip install .[mlx]
+          uv pip install .[mlx]
         shell: bash
 
       - name: Check style
+        if: matrix.os == 'ubuntu-latest'
         run: |
-          pip install .[quality]
+          uv pip install .[quality]
           ruff format --check .
 
       - name: Run tests
         if: matrix.version.arch != 'x64-freethreaded' && matrix.os != 'windows-11-arm'
         run: |
           cargo test --locked
-          pip install ".[testing]"
+          uv pip install ".[testing]"
           pytest -sv tests/
 
       - name: Run tests (Windows arm64)
         if: matrix.os == 'windows-11-arm'
         run: |
           cargo test --locked
-          pip install ".[testing]"
+          uv pip install ".[testing]"
           pytest -sv tests/ --ignore=tests/test_tf_comparison.py
 
       - name: Run tests (freethreaded)
         if: matrix.version.arch == 'x64-freethreaded'
         run: |
           cargo test --locked
-          pip install --extra-index-url https://pypi.anaconda.org/scientific-python-nightly-wheels/simple ".[testing]"
+          uv pip install --index-strategy unsafe-best-match --extra-index-url https://pypi.anaconda.org/scientific-python-nightly-wheels/simple ".[testing]"
           # importing msgpack._cmsgpack re-enables the GIL, so force-disable
           # until msgpack declares support
-          PYTHON_GIL=0 pytest -sv tests/ --ignore=tests/test_tf_comparison.py
+          PYTHON_GIL=0 pytest -sv tests/ --ignore=tests/test_tf_comparison.py --ignore=tests/test_flax_comparison.py
 
   test_s390x_big_endian:
     runs-on: ubuntu-latest
@@ -153,31 +154,22 @@ jobs:
     name: Test bigendian - S390X
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # compiled here, tested in the emulated container
+      - name: Build wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        with:
+          target: s390x-unknown-linux-gnu
+          args: --release --out dist --manifest-path bindings/python/Cargo.toml --locked
+          manylinux: auto
       - name: Set up QEMU
         uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a  # v4.3.0
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4.3.0
-      - name: Can push to GHCR?
+      - name: Can cache in GHCR?
         id: canpush
         shell: bash
         run: |
           echo "value=${{ github.event.pull_request.head.repo.fork == false }}" >> "$GITHUB_OUTPUT"
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
-        with:
-          # list of Docker images to use as base name for tags
-          images: |
-            ghcr.io/safetensors/safetensors/s390x
-          # generate Docker tags based on the following events/attributes
-          tags: |
-            type=schedule
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha
       - name: Login to Registry
         if: steps.canpush.outputs.value == 'true'
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
@@ -188,13 +180,12 @@ jobs:
       - name: Test big endian
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
         with:
+          # the checkout, which holds the wheel
+          context: .
           platforms: linux/s390x
           file: Dockerfile.s390x.test
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
           cache-from: ${{ steps.canpush.outputs.value == 'true' && 'type=registry,ref=ghcr.io/safetensors/safetensors/s390x:cache,mode=max' || 'type=gha' }}
           cache-to: ${{ steps.canpush.outputs.value == 'true' && 'type=registry,ref=ghcr.io/safetensors/safetensors/s390x:cache,mode=max' || 'type=gha' }}
-          push: ${{ steps.canpush.outputs.value == 'true' }}
 
   audit:
     name: Audit dependencies
@@ -210,8 +201,10 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Cargo install audit
-        run: cargo install cargo-audit
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2  # v2.90.0
+        with:
+          tool: cargo-audit
 
       - name: Run Audit
         run: cargo audit -D warnings

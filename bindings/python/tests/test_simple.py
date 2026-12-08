@@ -1,5 +1,7 @@
+import errno
 import importlib
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -8,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from safetensors import SafetensorError, TensorSpec, safe_open, serialize
+from safetensors import SafetensorError, TensorSpec, deserialize, safe_open, serialize
 from safetensors.numpy import load, load_file, save, save_file
 from safetensors.torch import _find_shared_tensors
 from safetensors.torch import load_file as load_file_pt
@@ -80,6 +82,36 @@ class TestCase(unittest.TestCase):
         out1 = save({"test1": data, "test2": data})
         out2 = save({"test2": data, "test1": data})
         self.assertEqual(out1, out2)
+
+    def test_serialization_non_contiguous(self):
+        data = np.arange(6, dtype=np.int32).reshape(2, 3)
+        views = {"transposed": data.T, "strided": data[:, ::2], "reversed": data[::-1]}
+        copies = {name: view.copy() for name, view in views.items()}
+        self.assertEqual(save(views), save(copies))
+
+    def test_load_keeps_values(self):
+        tensors = {
+            "i32": np.arange(6, dtype=np.int32).reshape(2, 3),
+            "f64": np.linspace(0.5, 3.0, 6),
+        }
+        for name, tensor in load(save(tensors)).items():
+            np.testing.assert_array_equal(tensor, tensors[name])
+
+    def test_serialization_metadata_deterministic(self):
+        tensors = {"test": np.zeros((2, 2), dtype=np.int32)}
+        metadata = {k: k for k in ["e", "b", "d", "a", "c"]}
+        out = save(tensors, metadata=metadata)
+        self.assertIn(b'{"a":"a","b":"b","c":"c","d":"d","e":"e"}', out)
+        for _ in range(5):
+            self.assertEqual(save(tensors, metadata=dict(metadata)), out)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for i in range(5):
+                filename = os.path.join(tmpdir, f"out_{i}.safetensors")
+                save_file(tensors, filename, metadata=dict(metadata))
+                self.assertEqual(Path(filename).read_bytes(), out)
+            with safe_open(filename, framework="np") as f:
+                self.assertEqual(list(f.metadata()), ["a", "b", "c", "d", "e"])
 
     def test_serialization_forces_alignment(self):
         data = np.zeros((2, 2), dtype=np.int32)
@@ -176,11 +208,36 @@ class WindowsTestCase(unittest.TestCase):
 
 
 class ErrorsTestCase(unittest.TestCase):
+    def test_deserialize_duplicate_tensor_name(self):
+        header = (
+            b'{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},'
+            b'"a":{"dtype":"I8","shape":[1],"data_offsets":[0,1]}}'
+        )
+        data = len(header).to_bytes(8, "little") + header + b"\x01"
+        with self.assertRaisesRegex(SafetensorError, "duplicate key `a`"):
+            deserialize(data)
+
     def test_file_not_found(self):
         with self.assertRaises(FileNotFoundError) as ctx:
             with safe_open("notafile", framework="pt"):
                 pass
-        self.assertEqual(str(ctx.exception), "No such file or directory: notafile")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        self.assertEqual(ctx.exception.filename, "notafile")
+
+    @unittest.skipIf(
+        sys.platform == "win32" or os.geteuid() == 0,
+        "needs a file the user cannot read",
+    )
+    def test_permission_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "unreadable.safetensors")
+            save_file({"a": np.zeros(2)}, path)
+            os.chmod(path, 0)
+            with self.assertRaises(PermissionError) as ctx:
+                with safe_open(path, framework="numpy"):
+                    pass
+            self.assertEqual(ctx.exception.errno, errno.EACCES)
+            self.assertEqual(ctx.exception.filename, path)
 
     def test_reserved_tensor_name(self):
         tensors = {"__metadata__": np.zeros((2,), dtype=np.float32)}
@@ -258,20 +315,29 @@ class ReadmeTestCase(unittest.TestCase):
     def test_exception(self):
         # Unknown dtype is rejected by TensorSpec's constructor.
         with self.assertRaises(SafetensorError):
-            TensorSpec(dtype="nonsense", shape=[1], data_ptr=0, data_len=0)
+            TensorSpec(dtype="nonsense", shape=[1], data=b"")
 
         # Raw dicts are no longer accepted by `serialize` (API moved to TensorSpec in 0.8.0).
         with self.assertRaises(TypeError):
-            serialize(
-                {
-                    "test": {
-                        "dtype": "float32",
-                        "shape": [1],
-                        "data_ptr": 0,
-                        "data_len": 0,
-                    }
-                }
-            )
+            serialize({"test": {"dtype": "float32", "shape": [1], "data": b"\0" * 4}})
+
+    def test_tensor_spec_data(self):
+        with self.assertRaisesRegex(SafetensorError, "data is 3 bytes"):
+            TensorSpec(dtype="float32", shape=[1], data=b"\0" * 3)
+
+        with self.assertRaisesRegex(SafetensorError, "not C-contiguous"):
+            TensorSpec(dtype="uint8", shape=[2, 3], data=np.zeros((3, 2), np.uint8).T)
+
+        with self.assertRaises(TypeError):
+            TensorSpec(dtype="uint8", shape=[1], data=[0])
+
+        # the spec keeps the memory it describes alive
+        spec = TensorSpec(
+            dtype="int64", shape=[4], data=np.arange(4, dtype="<i8").view(np.uint8)
+        )
+        self.assertEqual(spec.data_len, 32)
+        loaded = load(serialize({"test": spec}))
+        np.testing.assert_array_equal(loaded["test"], np.arange(4))
 
     def test_torch_slice(self):
         A = torch.randn((10, 5))
@@ -403,3 +469,25 @@ class ReadmeTestCase(unittest.TestCase):
                 str(cm.exception),
                 "Error during slicing [:, :20] with shape [10, 5]: index 19 out of bounds for tensor dimension #1 of size 5",
             )
+
+    def test_numpy_slice_negative_bounds(self):
+        A = np.random.rand(10, 5)
+        filename = f"./slice_neg_{threading.get_ident()}.safetensors"
+        save_file({"a": A}, filename)
+
+        with safe_open(filename, framework="np", device="cpu") as f:
+            slice_ = f.get_slice("a")
+            for index in [
+                np.s_[-3:],
+                np.s_[:-1],
+                np.s_[-4:-2],
+                np.s_[:, -2:],
+                np.s_[2:, :-3],
+                np.s_[-20:],
+                np.s_[:-20],
+                np.s_[-2:-5],
+                np.s_[-1, -3:],
+            ]:
+                tensor = slice_[index]
+                self.assertEqual(tensor.shape, A[index].shape, index)
+                self.assertTrue(np.array_equal(tensor, A[index]), index)

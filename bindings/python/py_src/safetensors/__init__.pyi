@@ -15,7 +15,7 @@
 import os
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-PrefetchPlan = Dict[str, Optional[slice]]
+PrefetchPlan = Dict[str, Optional[Any]]
 
 __version__: str
 
@@ -43,17 +43,10 @@ def serialize(
     """
     Serializes raw data.
 
-    NOTE: the caller is required to ensure any pointer passed via `TensorSpec.data_ptr` is valid
-    and stays alive for the duration of the serialization.
-    We will remove the need for the caller to hold references themselves when we drop support for
-    python versions prior to 3.11 where the `PyBuffer` API is available.
-    Creating a `PyBuffer` will enable us to hold a reference to each passed in data array,
-    increasing its ref count preventing the gc from collecting it while we serialize.
-
     Args:
         tensor_dict (`Dict[str, TensorSpec]`):
             Mapping of tensor name to its `TensorSpec`, e.g.:
-                {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data_ptr=1234, data_len=24)}
+                {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data=array)}
         metadata (`Dict[str, str]`, *optional*):
             The optional purely text annotations
 
@@ -72,17 +65,10 @@ def serialize_file(
     """
     Serializes raw data into file.
 
-    NOTE: the caller is required to ensure any pointer passed via `TensorSpec.data_ptr` is valid
-    and stays alive for the duration of the serialization.
-    We will remove the need for the caller to hold references themselves when we drop support for
-    python versions prior to 3.11 where the `PyBuffer` API is available.
-    Creating a `PyBuffer` will enable us to hold a reference to each passed in data array,
-    increasing its ref count preventing the gc from collecting it while we serialize.
-
     Args:
         tensor_dict (`Dict[str, TensorSpec]`):
             Mapping of tensor name to its `TensorSpec`, e.g.:
-                {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data_ptr=1234, data_len=24)}
+                {"tensor_name": TensorSpec(dtype="float32", shape=[2, 3], data=array)}
         filename (`str`, or `os.PathLike`):
             The name of the file to write into.
         metadata (`Dict[str, str]`, *optional*):
@@ -98,7 +84,7 @@ class TensorSpec:
     """
     Describes a single tensor passed to [`serialize`] / [`serialize_file`].
 
-    Constructed from Python as `TensorSpec(dtype, shape, data_ptr, data_len)`.
+    Constructed from Python as `TensorSpec(dtype, shape, data)`.
     The dtype string is validated at construction; an unknown dtype raises
     immediately rather than failing further inside the serializer.
 
@@ -109,17 +95,17 @@ class TensorSpec:
     transparently doubles the last dimension so `spec.shape` always reflects
     the logical element count.
 
-    SAFETY: `data_ptr` is a raw memory address. The caller must ensure the
-    underlying buffer stays alive for the duration of every `serialize` /
-    `serialize_file` call that consumes this spec.
+    `data` is an object exposing the tensor's bytes through the buffer protocol
+    (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
+    little-endian order, as many bytes as `dtype` and `shape` take. The spec
+    holds the buffer, which keeps the memory alive until the spec is dropped.
     """
     def __init__(
         self,
         *,
         dtype: str,
         shape: Sequence[int],
-        data_ptr: int,
-        data_len: int,
+        data: Any,
     ) -> None:
         pass
 
@@ -127,13 +113,6 @@ class TensorSpec:
     def data_len(self) -> int:
         """
         The length of the tensor's buffer in bytes.
-        """
-        pass
-
-    @property
-    def data_ptr(self) -> int:
-        """
-        The raw memory address of the tensor's contiguous buffer.
         """
         pass
 
@@ -179,12 +158,12 @@ class PrefetchLoader:
     """
     The tensors of one file loading to a CUDA device in the background, returned by
     `safe_open.prefetch`. Each tensor is handed out once, by `take` or by iterating, as a
-    zero-copy view of device memory. An allocation's memory is freed once every tensor in it
-    has been taken and dropped; allocations with untaken tensors are held until `close`.
+    tensor torch allocated on the CUDA stream current at `prefetch`, so torch accounts for it and
+    frees it when dropped; tensors not taken are released at `close`.
 
-    Tensors are ready on any stream when handed out. The free is fenced on the CUDA stream that was
-    current at hand-out; a consumer that reads a tensor on another stream must synchronize it before
-    dropping the last reference.
+    Tensors are ready on any stream when handed out. Their memory is kept for the stream current
+    at hand-out too; reading one on yet another stream needs `record_stream`, as for any torch
+    tensor.
     """
 
     def names(self) -> List[str]:
@@ -195,8 +174,8 @@ class PrefetchLoader:
     def take(self, name: str) -> Any:
         """
         Takes `name`'s tensor, waiting if its bytes have not landed yet. Each tensor can be
-        taken once, by `take` or by iterating the loader; asking again raises. Rows planned
-        as a slice come back as that slice.
+        taken once, by `take` or by iterating the loader; asking again raises. A tensor
+        planned as a slice comes back as that slice.
         """
         pass
     def __iter__(self) -> Iterator[Tuple[str, Any]]:
@@ -247,31 +226,54 @@ class safe_open:
         plan: Optional[PrefetchPlan] = None,
         *,
         device: Optional[Union[str, int]] = None,
-        threads: int = 8,
+        threads: int = 16,
+        direct: Optional[bool] = None,
     ) -> "PrefetchLoader":
         """
         Start loading the file's tensors to a CUDA device in the background.
 
         Returns a `PrefetchLoader` that hands each tensor out once, by `take(name)` or by
-        iterating it as `(name, tensor)` pairs in readiness order, as zero-copy views of
-        device memory. The handle itself is unchanged: its header queries and `get_slice`
-        keep working, and several loaders can be started from one handle (for instance one
-        per device). Requires `framework="pt"`; works with either backend. Each loader runs
-        `threads` reader threads; all loaders in the process share one pinned staging pool.
+        iterating it as `(name, tensor)` pairs in readiness order, as tensors torch allocates
+        as the load advances, at most about 1 GiB ahead of the reads. The handle itself is
+        unchanged: its header queries and `get_slice` keep working, and several loaders can be
+        started from one handle (for instance one per device). Requires `framework="pt"`; works
+        with either backend. Each loader runs `threads` reader threads; all loaders in the
+        process share one pinned staging pool.
+
+        Tensors are allocated on the CUDA stream current at the call, and their copies
+        wait for the work queued on that stream when they are allocated. To load
+        independently of that work, call `prefetch` under a side stream
+        (`with torch.cuda.stream(side):`); torch then keeps a separate cache for it.
 
         Args:
-            plan (`Dict[str, Optional[slice]]`, *optional*):
-                Which tensors to load: keys are tensor names, values `None` for
-                the whole tensor or a step-1 `slice` along its first dimension.
+            plan (`Dict[str, Optional[Any]]`, *optional*):
+                Which tensors to load, and which part of each: keys are tensor
+                names, values `None` for the whole tensor or any index `get_slice`
+                takes (an int, a slice, `...`, or a tuple of those). In a tuple, a
+                dimension's entry can also be a list of ints and slices, kept in
+                order along that dimension (e.g. the two halves of a fused
+                projection); an int in a list keeps its dimension, as in numpy.
                 Tensors absent from the plan are not loaded by this loader.
                 `None` (the default) loads every tensor whole.
             device (`str` or `int`, *optional*):
                 The CUDA device to load to; defaults to the handle's `device`.
-            threads (`int`, defaults to 8):
+            threads (`int`, defaults to 16):
                 Reader threads for this loader.
+            direct (`bool`, *optional*):
+                Whether to read the file directly from the disk, bypassing the page
+                cache. Direct reads are faster on fast disks but leave the file
+                uncached for later loads. `None` (the default) reads the parts already
+                cached from the cache and the rest directly; `True` reads everything
+                directly; `False` reads everything through the cache. Filesystems that
+                do not support direct reads always go through the cache.
 
-        Raises if a planned tensor has a dtype torch cannot represent (F6), if a
-        slice has a step other than 1, or if a sliced tensor is 0-d.
+        Raises if a planned tensor has a dtype the installed torch cannot represent
+        (F6, F8_E8M0 before torch 2.7, F4 before 2.8), if a slice has a step other
+        than 1, if the entries of a dimension overlap or are out of order, if a part
+        is too fragmented to load, or if torch can't allocate the first 1 GiB.
+        A later allocation failure ends the load: `take` and iteration raise, and the
+        tensors not taken are released at once; after any other failure they are
+        released at `close`.
         """
         pass
 
@@ -340,7 +342,8 @@ class safe_open:
         each, but specific `framework` + `device` combinations take an internal
         fast path. On Apple-silicon MPS with PyTorch and the `"pread"` backend,
         it bulk-allocates shared `MTLBuffer`s, fills them with parallel
-        `pread(2)`, and hands them to torch via DLPack with no extra copy.
+        `pread(2)`, and hands them to torch via DLPack with no extra copy. On a
+        CUDA device with PyTorch, it loads through `prefetch`.
 
         Returns:
             (`Dict[str, Tensor]`):

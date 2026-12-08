@@ -1,9 +1,11 @@
 //! Module Containing the most important structures
-use crate::lib::{Cow, HashMap, String, ToString, Vec};
+use crate::lib::{BTreeMap, Cow, Entry, HashMap, String, ToString, Vec};
 use crate::slice::{InvalidSlice, SliceIterator, TensorIndexer};
 use core::fmt::Display;
+use core::ops::Range;
 use core::str::Utf8Error;
-use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 #[cfg(feature = "std")]
 use std::{io::Write, path::Path};
 
@@ -89,9 +91,18 @@ impl Display for SafeTensorError {
                 write!(f, ") can't be created from {n_bytes} bytes")
             }
             MetadataIncompleteBuffer => write!(f, "incomplete metadata, file not fully covered"),
-            ValidationOverflow => write!(f, "overflow computing buffer size from shape and/or element type"),
-            MisalignedSlice => write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."),
-            ReservedTensorName(name) => write!(f, "tensor name `{name}` is reserved for the header metadata"),
+            ValidationOverflow => write!(
+                f,
+                "overflow computing buffer size from shape and/or element type"
+            ),
+            MisalignedSlice => write!(
+                f,
+                "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."
+            ),
+            ReservedTensorName(name) => write!(
+                f,
+                "tensor name `{name}` is reserved for the header metadata"
+            ),
         }
     }
 }
@@ -125,6 +136,7 @@ struct PreparedData {
     n: u64,
     header_bytes: Vec<u8>,
     offset: usize,
+    metadata: Metadata,
 }
 
 /// The trait necessary to enable safetensors to serialize a tensor
@@ -261,11 +273,16 @@ where
     let aligned_metadata_len = metadata_buf.len().next_multiple_of(N_LEN);
     metadata_buf.resize(aligned_metadata_len, b' ');
 
+    if aligned_metadata_len > MAX_HEADER_SIZE {
+        return Err(SafeTensorError::HeaderTooLarge);
+    }
+
     Ok((
         PreparedData {
             n: aligned_metadata_len as u64,
             header_bytes: metadata_buf,
             offset,
+            metadata,
         },
         tensors,
     ))
@@ -285,13 +302,10 @@ pub fn serialize<
             n,
             header_bytes,
             offset,
+            ..
         },
         tensors,
     ) = prepare(data, data_info)?;
-
-    if n > MAX_HEADER_SIZE as u64 {
-        return Err(SafeTensorError::HeaderTooLarge);
-    }
 
     let expected_size = N_LEN + header_bytes.len() + offset;
     let mut buffer: Vec<u8> = Vec::with_capacity(expected_size);
@@ -305,33 +319,81 @@ pub fn serialize<
     Ok(buffer)
 }
 
+/// Where [`serialize`] puts each part of the file.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLayout {
+    /// The bytes written before the tensor data: the 8-byte header length and the JSON header.
+    pub header: Vec<u8>,
+    /// Each tensor's name and byte range within the data section (which starts right
+    /// after `header`), in file order.
+    pub tensors: Vec<(String, Range<usize>)>,
+    /// The length of the data section in bytes.
+    pub data_len: usize,
+}
+
+/// Computes the [`FileLayout`] that [`serialize`] would produce for the same arguments,
+/// without reading any tensor data: only `dtype`, `shape` and `data_len` are used.
+/// The file is the header followed by each tensor's bytes at its range.
+pub fn file_layout<S, V, I>(
+    data: I,
+    data_info: Option<HashMap<String, String>>,
+) -> Result<FileLayout, SafeTensorError>
+where
+    S: AsRef<str> + Ord + Display,
+    V: View,
+    I: IntoIterator<Item = (S, V)>,
+{
+    let (
+        PreparedData {
+            n,
+            header_bytes,
+            offset,
+            metadata,
+        },
+        _,
+    ) = prepare(data, data_info)?;
+
+    let mut header = Vec::with_capacity(N_LEN + header_bytes.len());
+    header.extend(n.to_le_bytes());
+    header.extend(header_bytes);
+
+    let mut names = vec![String::new(); metadata.tensors.len()];
+    for (name, index) in metadata.index_map {
+        names[index] = name;
+    }
+    let tensors = names
+        .into_iter()
+        .zip(metadata.tensors)
+        .map(|(name, info)| (name, info.data_offsets.0..info.data_offsets.1))
+        .collect();
+
+    Ok(FileLayout {
+        header,
+        tensors,
+        data_len: offset,
+    })
+}
+
 #[cfg(feature = "std")]
 fn buffered_write_to_file<V: View>(
     path: impl AsRef<Path>,
     n: u64,
     header_bytes: &[u8],
     tensors: &[V],
-    total_size: usize,
 ) -> Result<(), SafeTensorError> {
     let path = path.as_ref();
-    // Write to a sibling tempfile then rename, so an existing `path` is never
-    // truncated under any mmap of it (e.g. tensors returned by `load_file`).
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    let write = |file: &std::fs::File| -> std::io::Result<()> {
+        // Serialize tensors to a file using direct I/O (bypassing page cache) using F_NOCACHE.
+        // This yields ~30% performance improvement.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            use std::os::fd::AsRawFd;
 
-    temp.as_file().set_len(total_size as u64)?;
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
 
-    // Serialize tensors to a file using direct I/O (bypassing page cache) using F_NOCACHE.
-    // This yields ~30% performance improvement.
-    #[cfg(target_os = "macos")]
-    unsafe {
-        use std::os::fd::AsRawFd;
-
-        libc::fcntl(temp.as_file().as_raw_fd(), libc::F_NOCACHE, 1);
-    }
-
-    {
-        let mut f = std::io::BufWriter::with_capacity(1024 * 1024, temp.as_file());
+        let mut f = std::io::BufWriter::with_capacity(1024 * 1024, file);
 
         f.write_all(n.to_le_bytes().as_ref())?;
         f.write_all(header_bytes)?;
@@ -340,9 +402,39 @@ fn buffered_write_to_file<V: View>(
             f.write_all(tensor.data().as_ref())?;
         }
 
-        f.flush()?;
+        f.flush()
+    };
+
+    // A new file is written in place: object store mounts refuse renames.
+    match std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => {
+            return write(&file).map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                e.into()
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
     }
 
+    // An existing `path` is replaced by a sibling tempfile, so it is never
+    // truncated under any mmap of it (e.g. tensors returned by `load_file`).
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let (file, temp) = tempfile::NamedTempFile::new_in(parent)?.into_parts();
+    // The tempfile is private to its owner: the new file keeps the permissions
+    // of the one it replaces, where the filesystem has any.
+    if let Ok(replaced) = std::fs::metadata(path) {
+        let _ = file.set_permissions(replaced.permissions());
+    }
+    let written = write(&file);
+    // Closed before `temp` is renamed or removed: some filesystems can't remove
+    // an open file.
+    drop(file);
+    written?;
     temp.persist(path).map_err(|e| e.error)?;
 
     Ok(())
@@ -364,21 +456,12 @@ where
 {
     let (
         PreparedData {
-            n,
-            header_bytes,
-            offset,
-            ..
+            n, header_bytes, ..
         },
         tensors,
     ) = prepare(data, data_info)?;
 
-    if n > MAX_HEADER_SIZE as u64 {
-        return Err(SafeTensorError::HeaderTooLarge);
-    }
-
-    let total_size = N_LEN + header_bytes.len() + offset;
-
-    buffered_write_to_file(filename, n, &header_bytes, &tensors, total_size)?;
+    buffered_write_to_file(filename, n, &header_bytes, &tensors)?;
 
     Ok(())
 }
@@ -423,7 +506,7 @@ impl<'data> SafeTensors<'data> {
         let metadata: HashMetadata =
             serde_json::from_str(string).map_err(SafeTensorError::InvalidHeaderDeserialization)?;
         let metadata: Metadata = metadata.try_into()?;
-        let buffer_end = metadata.validate()?;
+        let buffer_end = metadata.data_len();
         if buffer_end + N_LEN + n != buffer_len {
             return Err(SafeTensorError::MetadataIncompleteBuffer);
         }
@@ -542,20 +625,54 @@ pub struct Metadata {
     index_map: HashMap<String, usize>,
 }
 
-/// Helper struct used only for serialization and deserialization
-#[derive(Serialize, Deserialize)]
+/// Header fields as they appear in the file, before sorting tensors by offset.
+#[derive(Deserialize)]
 struct HashMetadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "__metadata__")]
-    metadata: Option<HashMap<String, String>>,
+    metadata: Option<UniqueMap<String>>,
     #[serde(flatten)]
-    tensors: HashMap<String, TensorInfo>,
+    tensors: UniqueMap<TensorInfo>,
+}
+
+/// A header map that rejects duplicate keys during deserialization.
+struct UniqueMap<V>(HashMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self(HashMap::new()))
+    }
+}
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMap<V> {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("a map with unique keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(key) = map.next_key()? {
+            match self.0.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(map.next_value()?);
+                }
+                Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "duplicate key `{}`",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 impl TryFrom<HashMetadata> for Metadata {
     type Error = SafeTensorError;
     fn try_from(hashdata: HashMetadata) -> Result<Self, Self::Error> {
-        let (metadata, tensors) = (hashdata.metadata, hashdata.tensors);
+        let metadata = hashdata.metadata.map(|map| map.0);
+        let UniqueMap(tensors) = hashdata.tensors;
         let mut tensors: Vec<_> = tensors.into_iter().collect();
         // We need to sort by offsets
         // Previous versions might have a different ordering
@@ -592,7 +709,8 @@ impl Serialize for Metadata {
         let mut map = serializer.serialize_map(Some(self.tensors.len() + length))?;
 
         if let Some(metadata) = &self.metadata {
-            map.serialize_entry("__metadata__", metadata)?;
+            let sorted: BTreeMap<&String, &String> = metadata.iter().collect();
+            map.serialize_entry("__metadata__", &sorted)?;
         }
 
         for (name, info) in names.iter().zip(&self.tensors) {
@@ -631,7 +749,7 @@ impl Metadata {
         Ok(metadata)
     }
 
-    fn validate(&self) -> Result<usize, SafeTensorError> {
+    fn validate(&self) -> Result<(), SafeTensorError> {
         let mut start = 0;
         for (i, info) in self.tensors.iter().enumerate() {
             let (s, e) = info.data_offsets;
@@ -646,15 +764,15 @@ impl Metadata {
 
             start = e;
 
-            let nelements: usize = info
+            // Bound non-zero dims even when a zero dim makes the tensor empty:
+            // consumers still derive strides from them.
+            let nbits = info
                 .shape
                 .iter()
-                .copied()
-                .try_fold(1usize, usize::checked_mul)
+                .filter(|&&d| d != 0)
+                .try_fold(info.dtype.bitsize(), |acc, &d| acc.checked_mul(d))
                 .ok_or(SafeTensorError::ValidationOverflow)?;
-            let nbits = nelements
-                .checked_mul(info.dtype.bitsize())
-                .ok_or(SafeTensorError::ValidationOverflow)?;
+            let nbits = if info.shape.contains(&0) { 0 } else { nbits };
 
             if nbits % 8 != 0 {
                 return Err(SafeTensorError::MisalignedSlice);
@@ -667,7 +785,7 @@ impl Metadata {
                 return Err(SafeTensorError::TensorInvalidInfo);
             }
         }
-        Ok(start)
+        Ok(())
     }
 
     /// Gives back the tensor metadata
@@ -1391,6 +1509,29 @@ mod tests {
         std::fs::remove_file(&filename).unwrap();
     }
 
+    #[cfg(all(feature = "std", unix))]
+    #[test]
+    fn test_serialize_to_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("model.safetensors");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let bytes = [0u8; 4];
+        let view = TensorView::new(Dtype::I32, vec![1], &bytes).unwrap();
+        let metadata: HashMap<String, TensorView> = [("w".to_string(), view)].into_iter().collect();
+
+        serialize_to_file(&metadata, None, &filename).unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::File::create(&plain).unwrap();
+        assert_eq!(mode(&filename), mode(&plain));
+
+        std::fs::set_permissions(&filename, std::fs::Permissions::from_mode(0o640)).unwrap();
+        serialize_to_file(&metadata, None, &filename).unwrap();
+        assert_eq!(mode(&filename), 0o640);
+    }
+
     #[test]
     fn test_empty_shapes_allowed() {
         let serialized = b"8\x00\x00\x00\x00\x00\x00\x00{\"test\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[0,4]}}\x00\x00\x00\x00";
@@ -1451,11 +1592,7 @@ mod tests {
             );
         }
 
-        let metadata = HashMetadata {
-            metadata: None,
-            tensors,
-        };
-        let serialized = serde_json::to_string(&metadata).unwrap();
+        let serialized = serde_json::to_string(&tensors).unwrap();
         let serialized = serialized.as_bytes();
 
         let n = serialized.len();
@@ -1555,6 +1692,45 @@ mod tests {
         }
     }
 
+    fn assert_duplicate_header_key(header: &str, key: &str) {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        let error = SafeTensors::deserialize(&bytes).unwrap_err();
+        let SafeTensorError::InvalidHeaderDeserialization(source) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(
+            source
+                .to_string()
+                .contains(&format!("duplicate key `{key}`")),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_header_tensor_name() {
+        let tensor = r#"{"dtype":"U8","shape":[0],"data_offsets":[0,0]}"#;
+        let header = format!(r#"{{"a":{tensor},"b":{tensor},"\u0061":{tensor}}}"#);
+        assert_duplicate_header_key(&header, "a");
+    }
+
+    #[test]
+    fn test_duplicate_header_metadata_key() {
+        assert_duplicate_header_key(
+            r#"{"__metadata__":{"format":"pt","format":"np"}}"#,
+            "format",
+        );
+    }
+
+    #[test]
+    fn test_tensor_name_can_also_be_a_metadata_key() {
+        let header =
+            r#"{"__metadata__":{"a":"label"},"a":{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#;
+        let metadata: Metadata = serde_json::from_str(header).unwrap();
+        assert_eq!(metadata.offset_keys(), ["a"]);
+        assert_eq!(metadata.metadata().as_ref().unwrap()["a"], "label");
+    }
+
     #[test]
     /// Test that the JSON header may be trailing-padded with JSON whitespace characters.
     fn test_whitespace_padded_header() {
@@ -1616,6 +1792,15 @@ mod tests {
             }
             _ => panic!("This should not be able to be deserialized"),
         }
+        // Zero dim makes numel 0, but the other dims still overflow.
+        let header =
+            br#"{"test":{"dtype":"F32","shape":[0,4294967296,4294967296],"data_offsets":[0,0]}}"#;
+        let mut serialized = (header.len() as u64).to_le_bytes().to_vec();
+        serialized.extend_from_slice(header);
+        assert!(matches!(
+            SafeTensors::deserialize(&serialized),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
     }
 
     #[test]
@@ -1632,5 +1817,94 @@ mod tests {
             }
             _ => panic!("This should not be able to be serialized"),
         }
+    }
+
+    #[test]
+    fn test_metadata_keys_serialized_sorted() {
+        let tensors: HashMap<String, TensorView> = HashMap::new();
+        let keys = ["e", "b", "d", "a", "c"];
+        let forward: HashMap<String, String> = keys
+            .iter()
+            .map(|k| (k.to_string(), k.to_string()))
+            .collect();
+        let backward: HashMap<String, String> = keys
+            .iter()
+            .rev()
+            .map(|k| (k.to_string(), k.to_string()))
+            .collect();
+
+        let out = serialize(&tensors, Some(forward)).unwrap();
+        assert_eq!(out, serialize(&tensors, Some(backward)).unwrap());
+        let header = br#"{"__metadata__":{"a":"a","b":"b","c":"c","d":"d","e":"e"}}"#;
+        assert_eq!(&out[8..8 + header.len()], header);
+    }
+
+    struct NoDataView(TensorView<'static>);
+
+    impl View for NoDataView {
+        fn dtype(&self) -> Dtype {
+            self.0.dtype()
+        }
+        fn shape(&self) -> &[usize] {
+            self.0.shape()
+        }
+        fn data(&self) -> Cow<'_, [u8]> {
+            panic!("layout must not read tensor data")
+        }
+        fn data_len(&self) -> usize {
+            self.0.data_len()
+        }
+    }
+
+    fn check_layout(
+        tensors: &[(&str, TensorView<'static>)],
+        data_info: Option<HashMap<String, String>>,
+    ) {
+        let serialized =
+            serialize(tensors.iter().map(|(k, v)| (*k, v)), data_info.clone()).unwrap();
+        let no_data = tensors.iter().map(|(k, v)| (*k, NoDataView(v.clone())));
+        let layout = file_layout(no_data, data_info).unwrap();
+
+        let (n, metadata) = SafeTensors::read_metadata(&serialized).unwrap();
+        assert_eq!(layout.header, serialized[..N_LEN + n]);
+        assert_eq!(layout.data_len, serialized.len() - layout.header.len());
+        let expected: Vec<_> = metadata
+            .offset_keys()
+            .into_iter()
+            .map(|name| {
+                let (start, end) = metadata.info(&name).unwrap().data_offsets;
+                (name, start..end)
+            })
+            .collect();
+        assert_eq!(layout.tensors, expected);
+    }
+
+    #[test]
+    fn test_layout_matches_serialize() {
+        static F32: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        static U8: [u8; 3] = [9, 10, 11];
+        static F64: [u8; 16] = [12; 16];
+        static BF16: [u8; 4] = [13, 14, 15, 16];
+        let tensors = [
+            ("u8", TensorView::new(Dtype::U8, vec![3], &U8).unwrap()),
+            ("f32", TensorView::new(Dtype::F32, vec![2], &F32).unwrap()),
+            (
+                "bf16",
+                TensorView::new(Dtype::BF16, vec![2], &BF16).unwrap(),
+            ),
+            ("a_f64", TensorView::new(Dtype::F64, vec![2], &F64).unwrap()),
+            (
+                "empty",
+                TensorView::new(Dtype::F32, vec![0, 3], &[]).unwrap(),
+            ),
+        ];
+        check_layout(&tensors, None);
+        let data_info = HashMap::from([("format".to_string(), "pt".to_string())]);
+        check_layout(&tensors, Some(data_info));
+    }
+
+    #[test]
+    fn test_layout_no_tensors() {
+        check_layout(&[], None);
     }
 }
