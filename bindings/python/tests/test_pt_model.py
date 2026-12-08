@@ -294,3 +294,34 @@ class TorchModelTestCase(unittest.TestCase):
             """Unexpected key(s) in state_dict: "b.bias", "b.weight""",
             str(ctx.exception),
         )
+
+    def test_shared_batchnorm_alias_loads(self):
+        class SharedBatchNorm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = torch.nn.Sequential(
+                    torch.nn.Linear(4, 4), torch.nn.BatchNorm1d(4)
+                )
+                self.prior = torch.nn.Module()
+                self.prior.encoder = self.encoder
+
+        torch.manual_seed(0)
+        model = SharedBatchNorm()
+        model.train()
+        model.encoder(torch.randn(8, 4))
+        tracked = model.encoder[1].num_batches_tracked.item()
+        self.assertGreater(tracked, 0)
+        save_model(model, "tmp_shared_bn.safetensors")
+
+        model2 = SharedBatchNorm()
+        missing, unexpected = load_model(model2, "tmp_shared_bn.safetensors")
+        self.assertEqual(list(missing), [])
+        self.assertEqual(list(unexpected), [])
+        torch.testing.assert_close(
+            model2.encoder[1].running_mean, model.encoder[1].running_mean
+        )
+        torch.testing.assert_close(
+            model2.prior.encoder[1].running_mean, model.encoder[1].running_mean
+        )
+        self.assertEqual(model2.encoder[1].num_batches_tracked.item(), tracked)
+        self.assertEqual(model2.prior.encoder[1].num_batches_tracked.item(), tracked)
