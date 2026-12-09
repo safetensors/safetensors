@@ -289,7 +289,13 @@ pub trait Scatter: Send + Sync {
     /// are offsets in [`Staged::bytes`], destinations addresses in this space.
     /// Keeps `staged` until the copies read it, and returns a fence when they
     /// complete after the call. On an error, no copy is left in flight.
-    fn scatter(
+    ///
+    /// # Safety
+    ///
+    /// Each destination is valid for writes of the bytes its copy covers, in
+    /// this space, until the copies complete: when the call returns, or with
+    /// the fence it returned.
+    unsafe fn scatter(
         &self,
         staged: Staged,
         copies: &[StridedCopy],
@@ -314,7 +320,12 @@ pub trait Scatter: Send + Sync {
     /// Reads a chunk straight to its destinations as `copies` say, sources being
     /// offsets from `start` in `from`, if this memory takes reads: `false` when
     /// the chunk has to be staged.
-    fn pull(
+    ///
+    /// # Safety
+    ///
+    /// Each destination is valid for writes of the bytes its copy covers, in
+    /// this space, until the call returns.
+    unsafe fn pull(
         &self,
         _from: &dyn ReadAt,
         _start: u64,
@@ -325,12 +336,13 @@ pub trait Scatter: Send + Sync {
 }
 
 impl<S: Scatter + ?Sized> Scatter for Box<S> {
-    fn scatter(
+    unsafe fn scatter(
         &self,
         staged: Staged,
         copies: &[StridedCopy],
     ) -> Result<Option<Arc<dyn Fence>>, Error> {
-        (**self).scatter(staged, copies)
+        // SAFETY: the caller's contract, passed on
+        unsafe { (**self).scatter(staged, copies) }
     }
 
     fn allocation_end(&self, addr: u64) -> Option<u64> {
@@ -345,8 +357,14 @@ impl<S: Scatter + ?Sized> Scatter for Box<S> {
         (**self).enter()
     }
 
-    fn pull(&self, from: &dyn ReadAt, start: u64, copies: &[StridedCopy]) -> Result<bool, Error> {
-        (**self).pull(from, start, copies)
+    unsafe fn pull(
+        &self,
+        from: &dyn ReadAt,
+        start: u64,
+        copies: &[StridedCopy],
+    ) -> Result<bool, Error> {
+        // SAFETY: the caller's contract, passed on
+        unsafe { (**self).pull(from, start, copies) }
     }
 }
 
@@ -380,7 +398,7 @@ impl Gather for Host {
 }
 
 impl Scatter for Host {
-    fn scatter(
+    unsafe fn scatter(
         &self,
         staged: Staged,
         copies: &[StridedCopy],
@@ -390,22 +408,25 @@ impl Scatter for Host {
             for row in 0..c.height {
                 let from = &src[c.src + row * c.src_pitch..][..c.width];
                 let to = (c.dst + row * c.dst_pitch) as *mut u8;
-                // SAFETY: `Memory::provide` requires the address writable for its
-                // span's bytes, which the row is within
+                // SAFETY: the caller keeps the row's destination writable
                 unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to, c.width) };
             }
         }
         Ok(None)
     }
 
-    fn pull(&self, from: &dyn ReadAt, start: u64, copies: &[StridedCopy]) -> Result<bool, Error> {
+    unsafe fn pull(
+        &self,
+        from: &dyn ReadAt,
+        start: u64,
+        copies: &[StridedCopy],
+    ) -> Result<bool, Error> {
         // a read per row of a gather, or per small tensor, costs more than a copy
         if copies.len() > MAX_READS || copies.iter().any(|c| c.height != 1) {
             return Ok(false);
         }
         for c in copies {
-            // SAFETY: `Memory::provide` requires the address writable for its
-            // span's bytes, which `c` is within
+            // SAFETY: the caller keeps `c.dst` writable for `c.width` bytes
             let dst = unsafe { std::slice::from_raw_parts_mut(c.dst as *mut u8, c.width) };
             from.read_at(start + c.src as u64, dst)?;
         }
@@ -637,14 +658,19 @@ impl<S: Scatter> Sink for Memory<S> {
 
     fn drain(&self, staged: Staged) -> Result<(), Error> {
         let chunk = self.plan.chunk_at(staged.file());
-        let fence = self.space.scatter(staged, &self.copies(chunk)?)?;
+        let copies = self.copies(chunk)?;
+        // SAFETY: [`Memory::provide`] requires each address writable for its
+        // span's bytes until its copies completed, which each copy is within
+        let fence = unsafe { self.space.scatter(staged, &copies)? };
         let _ = self.landed[chunk].set(fence);
         Ok(())
     }
 
     fn pull(&self, file: &Range<u64>, from: &dyn ReadAt) -> Result<bool, Error> {
         let chunk = self.plan.chunk_at(file);
-        let pulled = self.space.pull(from, file.start, &self.copies(chunk)?)?;
+        let copies = self.copies(chunk)?;
+        // SAFETY: as in [`Self::drain`]
+        let pulled = unsafe { self.space.pull(from, file.start, &copies)? };
         if pulled {
             let _ = self.landed[chunk].set(None);
         }
@@ -1056,7 +1082,7 @@ mod tests {
     }
 
     impl Scatter for Buffer {
-        fn scatter(
+        unsafe fn scatter(
             &self,
             staged: Staged,
             copies: &[StridedCopy],
