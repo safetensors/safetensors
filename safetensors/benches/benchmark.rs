@@ -8,7 +8,7 @@ fn get_sample_data() -> (Vec<u8>, Vec<usize>, Dtype) {
     let shape = vec![1000, 500];
     let dtype = Dtype::F32;
     let nbits = shape.iter().product::<usize>() * dtype.bitsize();
-    assert!(nbits % 8 == 0);
+    assert!(nbits.is_multiple_of(8));
     let n: usize = nbits / 8; // 4
     let data = vec![0; n];
 

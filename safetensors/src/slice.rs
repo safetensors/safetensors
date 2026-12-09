@@ -429,11 +429,11 @@ pub fn slice_byte_ranges(
                 if step == 1 && start == 0 && stop == dim {
                     // Full range, nothing sliced yet; just grow the span.
                 } else if step == 1 {
-                    if start * span % 8 != 0 {
+                    if !(start * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let offset = (start * span) / 8;
-                    if stop * span % 8 != 0 {
+                    if !(stop * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let small_span = (stop * span) / 8 - offset;
@@ -441,7 +441,7 @@ pub fn slice_byte_ranges(
                 } else {
                     // Strided innermost dim: each kept element is its own run.
                     for n in (start..stop).step_by(step) {
-                        if n * span % 8 != 0 || (n + 1) * span % 8 != 0 {
+                        if !(n * span).is_multiple_of(8) || !((n + 1) * span).is_multiple_of(8) {
                             return Err(InvalidSlice::MisalignedSlice);
                         }
                         indices.push(((n * span) / 8, ((n + 1) * span) / 8));
@@ -451,7 +451,7 @@ pub fn slice_byte_ranges(
                 let capacity = (stop - start).div_ceil(step) * indices.len();
                 let mut newindices = Vec::with_capacity(capacity);
                 for n in (start..stop).step_by(step) {
-                    if n * span % 8 != 0 {
+                    if !(n * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let offset = (n * span) / 8;
@@ -471,7 +471,7 @@ pub fn slice_byte_ranges(
         // happened, the whole tensor is the result. `span` ended as
         // bitsize * product(shape).
         let total_bits = span;
-        if total_bits % 8 != 0 {
+        if !total_bits.is_multiple_of(8) {
             return Err(InvalidSlice::MisalignedSlice);
         }
         indices.push((0, total_bits / 8));
@@ -625,7 +625,7 @@ pub fn slice_layout(
         }
     }
     let byte = |bits: usize| {
-        if bits % 8 == 0 {
+        if bits.is_multiple_of(8) {
             Ok(bits / 8)
         } else {
             Err(InvalidSlice::MisalignedSlice)
@@ -717,10 +717,10 @@ pub fn slice_layout(
         .map(|c| c.src + (c.height - 1) * c.src_pitch + c.width)
         .max()
         .unwrap_or(0);
-    if let [c] = copies.as_slice() {
-        if c.height == 1 {
-            return Ok(SliceLayout::contiguous(start..end, result_shape));
-        }
+    if let [c] = copies.as_slice()
+        && c.height == 1
+    {
+        return Ok(SliceLayout::contiguous(start..end, result_shape));
     }
     for c in &mut copies {
         c.src -= start;
@@ -1029,7 +1029,9 @@ mod layout_tests {
                     .take(sliced)
                     .map(|(mut cuts, &dim)| {
                         cuts.sort();
-                        cuts.chunks_exact(2)
+                        let (pairs, _) = cuts.as_chunks::<2>();
+                        pairs
+                            .iter()
                             .filter(|pair| pair[0].0 < dim)
                             .map(|pair| match (pair[0], pair[1].0) {
                                 ((start, true), stop) if stop == start + 1 => {

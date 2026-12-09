@@ -870,7 +870,7 @@ impl<'data> TensorView<'data> {
         let n_elements: usize = shape.iter().product();
 
         let nbits = n_elements * dtype.bitsize();
-        if nbits % 8 != 0 {
+        if !nbits.is_multiple_of(8) {
             return Err(SafeTensorError::MisalignedSlice);
         }
         let size = nbits
@@ -1106,7 +1106,7 @@ mod tests {
                         // This cannot overflow because the size of
                         // the vector and elements are so small.
                         let bitlength: usize = shape.iter().product::<usize>() * dtype.bitsize();
-                        if bitlength % 8 != 0 {
+                        if !bitlength.is_multiple_of(8) {
                             return None;
                         }
                         let length = bitlength.div_ceil(8);
@@ -1394,7 +1394,7 @@ mod tests {
             .map(|(_, shape)| shape.iter().product::<usize>())
             .sum::<usize>()
             * dtype.bitsize();
-        if nbits % 8 != 0 {
+        if !nbits.is_multiple_of(8) {
             panic!("Misaligned slice");
         }
         let n = nbits
