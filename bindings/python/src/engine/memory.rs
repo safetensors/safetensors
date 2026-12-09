@@ -307,7 +307,12 @@ pub trait Scatter: Send + Sync {
 pub trait Gather: Send + Sync {
     /// Runs `copies` into `dst`: each source is an address in this memory,
     /// each destination an offset in `dst`. All copies are done on return.
-    fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error>;
+    ///
+    /// # Safety
+    ///
+    /// Each source is valid for reads of the bytes its copy covers, in this
+    /// memory, until the call returns.
+    unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error>;
 }
 
 /// Host memory, copied by the worker
@@ -316,11 +321,10 @@ pub struct Host;
 
 #[cfg(all(test, target_os = "linux"))]
 impl Gather for Host {
-    fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
+    unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
         for c in copies {
             debug_assert_eq!(c.height, 1);
-            // SAFETY: `Memory::provide` requires the address readable for its
-            // span's bytes, which `c` is within
+            // SAFETY: the caller keeps `c.src` readable for `c.width` bytes
             let src = unsafe { std::slice::from_raw_parts(c.src as *const u8, c.width) };
             dst[c.dst..c.dst + c.width].copy_from_slice(src);
         }
@@ -495,7 +499,9 @@ impl<S: Gather> Source for Memory<S> {
         let copies: Vec<StridedCopy> = spans
             .filter_map(|s| self.plan.copy_from(s, &file, self.dest(s).addr))
             .collect();
-        self.space.gather(&mut slab[..len], &copies)?;
+        // SAFETY: [`Memory::provide`] requires each address readable for its
+        // span's bytes until the transfer returns, which each copy is within
+        unsafe { self.space.gather(&mut slab[..len], &copies)? };
         Ok(Staged::new(slab, 0, file))
     }
 }
