@@ -105,7 +105,9 @@ cd safetensors
 
 ### Rust Core
 
-The core library lives in `safetensors/`. To build and test it:
+The core library in `safetensors/` and the Python bindings in `bindings/python/`
+share a Cargo workspace and lockfile. Cargo commands at the repository root
+target the core library by default. To build and test it:
 
 ```bash
 cd safetensors

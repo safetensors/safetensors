@@ -3,6 +3,8 @@ name: Python
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "safetensors/**"
       - "bindings/python/**"
       - "README.md"
@@ -72,8 +74,6 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
-        with:
-          workspaces: "bindings/python"
 
       - name: Install Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -208,4 +208,3 @@ jobs:
 
       - name: Run Audit
         run: cargo audit -D warnings
-        working-directory: ./bindings/python
