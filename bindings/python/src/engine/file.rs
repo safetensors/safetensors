@@ -11,13 +11,13 @@ use super::{
 pub(super) const DIRECT_ALIGN: usize = 4096;
 
 /// A file read with `O_DIRECT` where the filesystem allows it
-pub(super) struct DirectFile {
+pub(super) struct FileHandle {
     file: Arc<File>,
     #[cfg(target_os = "linux")]
-    direct: Option<Direct>,
+    direct: Option<DirectFd>,
 }
 
-impl DirectFile {
+impl FileHandle {
     /// `direct` as in [`Loader::load`]. Direct reads need `aligned_slabs` and a
     /// filesystem that supports them; reads go through the page cache otherwise.
     pub(super) fn new(file: Arc<File>, direct: Option<bool>, aligned_slabs: bool) -> Self {
@@ -25,7 +25,7 @@ impl DirectFile {
         {
             use std::os::fd::AsRawFd;
             let direct = match direct {
-                Some(true) | None if aligned_slabs => Direct::open(&file, direct.is_none()),
+                Some(true) | None if aligned_slabs => DirectFd::open(&file, direct.is_none()),
                 _ => None,
             };
             if direct.is_none() {
@@ -69,7 +69,7 @@ impl DirectFile {
     }
 }
 
-impl Source for DirectFile {
+impl Source for FileHandle {
     fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
         let head = self.read(&mut slab, file.start, (file.end - file.start) as usize)?;
         Ok(Staged::new(slab, head, file))
@@ -78,7 +78,7 @@ impl Source for DirectFile {
 
 /// The file reopened `O_DIRECT`
 #[cfg(target_os = "linux")]
-struct Direct {
+struct DirectFd {
     file: File,
     /// of offsets, lengths and buffers; divides [`DIRECT_ALIGN`]
     align: usize,
@@ -89,7 +89,7 @@ struct Direct {
 }
 
 #[cfg(target_os = "linux")]
-impl Direct {
+impl DirectFd {
     fn open(file: &File, cached_first: bool) -> Option<Self> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let align = direct_align(file)?;
@@ -179,7 +179,7 @@ pub(super) mod tests {
     use super::DIRECT_ALIGN;
     #[cfg(target_os = "linux")]
     use {
-        super::DirectFile,
+        super::FileHandle,
         crate::engine::pool::SLAB_SIZE,
         std::{fs::File, sync::Arc},
     };
@@ -237,7 +237,7 @@ pub(super) mod tests {
         ];
         let (mut buf, at) = slab_buf(SLAB_SIZE, 0);
         for direct in [None, Some(true), Some(false)] {
-            let source = DirectFile::new(file.clone(), direct, true);
+            let source = FileHandle::new(file.clone(), direct, true);
             for cold in [true, false] {
                 for (offset, len) in cases {
                     if cold {
@@ -263,7 +263,7 @@ pub(super) mod tests {
         // a direct read into a misaligned buffer fails with EINVAL
         let (path, file, data) = random_file("einval", 3 * DIRECT_ALIGN);
         let (mut buf, at) = slab_buf(SLAB_SIZE, 1);
-        let source = DirectFile::new(file.clone(), Some(true), true);
+        let source = FileHandle::new(file.clone(), Some(true), true);
         if let Some(direct) = &source.direct {
             evict(&file);
             let head = source.read(&mut buf[at.clone()], 5, 5000).unwrap();
