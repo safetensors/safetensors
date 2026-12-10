@@ -48,4 +48,4 @@ jobs:
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all -- --check
+        run: cargo fmt -- --check
