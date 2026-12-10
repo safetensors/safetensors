@@ -461,13 +461,15 @@ impl Shared {
                     dst_pitch: len,
                 };
                 let bytes = Staged::new(staged.slab, staged.head, staged.file);
+                // SAFETY: [`Reader::read`] requires the target writable for its
+                // range until the request is waited, which waits for the fence
                 match staged.device {
-                    Some(device) => device.space.scatter(bytes, &[copy]),
+                    Some(device) => unsafe { device.space.scatter(bytes, &[copy]) },
                     #[cfg(any(
                         target_os = "linux",
                         all(target_os = "macos", target_arch = "aarch64")
                     ))]
-                    None => Host.scatter(bytes, &[copy]),
+                    None => unsafe { Host.scatter(bytes, &[copy]) },
                     #[cfg(not(any(
                         target_os = "linux",
                         all(target_os = "macos", target_arch = "aarch64")
