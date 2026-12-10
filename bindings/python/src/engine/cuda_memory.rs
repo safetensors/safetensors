@@ -2,14 +2,14 @@
 //! memory as a pool [`Backing`], events as [`Fence`]s.
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
 
 use super::{
-    cuda::{api, CudaApi, CudaError, DeviceGuard, Event, Stream},
+    cuda::{CudaApi, CudaError, DeviceGuard, Event, Stream, api},
     memory::Scatter,
-    pool::{Backing, SlabPool, SLAB_SIZE},
+    pool::{Backing, SLAB_SIZE, SlabPool},
     transfer::{Error, Fence, Staged},
 };
 use safetensors::slice::StridedCopy;

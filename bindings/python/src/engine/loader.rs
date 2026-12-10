@@ -17,7 +17,7 @@
 //!   DirectFile::fill(c, slab)            one read per chunk
 //!   Memory::drain -> CudaDevice::scatter one memcpyAsync per run of adjacent
 //!                                        destinations, on the device stream;
-//!                                        memcpy2DAsync for a gather's rows;
+//!                                        memcpy2DAsync for strided rows;
 //!                                        an event after them, which the
 //!                                        chunk and its slab keep
 //! consumer
@@ -40,14 +40,14 @@ use std::{
 };
 
 use super::{
-    cuda::{api, CudaApi, CudaError},
-    cuda_memory::{pinned_pool, CudaDevice, CudaEvent, MAX_DEVICES},
+    cuda::{CudaApi, CudaError, api},
+    cuda_memory::{CudaDevice, CudaEvent, MAX_DEVICES, pinned_pool},
     file::DirectFile,
     memory::{LoadPlan, Memory, Span},
     pool::SlabPool,
-    transfer::{self, Error, Fence, Plan, Sink, CHUNK_SIZE},
+    transfer::{self, CHUNK_SIZE, Error, Fence, Plan, Sink},
 };
-use safetensors::slice::Gather;
+use safetensors::slice::StridedCopy;
 
 #[derive(Debug)]
 pub enum LoaderError {
@@ -74,10 +74,9 @@ impl Display for LoaderError {
                 "no CUDA runtime is loaded in this process; import a CUDA-enabled \
                  framework (torch) before calling prefetch()"
             ),
-            Self::InvalidDevice(d) => write!(
-                f,
-                "device index {d} is out of range (0..{MAX_DEVICES})"
-            ),
+            Self::InvalidDevice(d) => {
+                write!(f, "device index {d} is out of range (0..{MAX_DEVICES})")
+            }
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Other(e) => write!(f, "{e}"),
             Self::WorkerFailed(msg) => f.write_str(msg),
@@ -284,9 +283,9 @@ impl<D> Feed<D> {
 impl<D: Send + 'static> Loader<D> {
     /// Starts the workers. They copy a span once it has a destination: give
     /// them with [`Feed::provide`], in plan order, as the load advances.
-    /// `gathers` has one entry per span: `Some` when its destination is
-    /// [`Gather::len`] bytes packed by the gather's copies (see
-    /// [`safetensors::slice::slice_layout`]) rather than the span's bytes.
+    /// `strided_copies` has one entry per span: `Some` when its destination is packed
+    /// by these copies (see [`safetensors::slice::slice_layout`]) rather than
+    /// the span's bytes.
     /// `direct`: `Some(false)` reads chunks through the page cache, `Some(true)`
     /// with `O_DIRECT`, `None` through the page cache when it holds the whole
     /// chunk and with `O_DIRECT` otherwise.
@@ -297,13 +296,13 @@ impl<D: Send + 'static> Loader<D> {
         device: i32,
         threads: usize,
         spans: Vec<Span>,
-        gathers: Vec<Option<Gather>>,
+        strided_copies: Vec<Option<Vec<StridedCopy>>>,
     ) -> Result<Self, LoaderError> {
         let cuda_api = api().ok_or(LoaderError::CudaRuntimeLoad)?;
         if !(0..MAX_DEVICES as i32).contains(&device) {
             return Err(LoaderError::InvalidDevice(device));
         }
-        let plan = LoadPlan::new(spans, gathers, in_file_offset, CHUNK_SIZE);
+        let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
         let memory = Memory::new(plan, CudaDevice::new(cuda_api, device)?);
         let chunks = memory.chunks();
         // avoid spawning too many threads when not needed, up to chunks.len()

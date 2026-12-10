@@ -84,7 +84,7 @@ impl<D> Loader<D> {
         _device: i32,
         _threads: usize,
         _spans: Vec<Span>,
-        _gathers: Vec<Option<safetensors::slice::Gather>>,
+        _strided_copies: Vec<Option<Vec<safetensors::slice::StridedCopy>>>,
     ) -> Result<Self, LoaderError> {
         Err(LoaderError)
     }
