@@ -3274,19 +3274,18 @@ fn get_pydtype(
     is_numpy: bool,
 ) -> PyResult<Py<PyAny>> {
     Python::attach(|py| {
+        // NumPy extensions register dtype names without adding attributes to numpy.
+        let registered_dtype = |name| {
+            if is_numpy {
+                module.call_method1(intern!(py, "dtype"), (name,))
+            } else {
+                module.getattr(name)
+            }
+        };
         let dtype: Py<PyAny> = match dtype {
             Dtype::F64 => module.getattr(intern!(py, "float64"))?.into(),
             Dtype::F32 => module.getattr(intern!(py, "float32"))?.into(),
-            Dtype::BF16 => {
-                if is_numpy {
-                    module
-                        .getattr(intern!(py, "dtype"))?
-                        .call1(("bfloat16",))?
-                        .into()
-                } else {
-                    module.getattr(intern!(py, "bfloat16"))?.into()
-                }
-            }
+            Dtype::BF16 => registered_dtype(intern!(py, "bfloat16"))?.into(),
             Dtype::F16 => module.getattr(intern!(py, "float16"))?.into(),
             Dtype::U64 => module.getattr(intern!(py, "uint64"))?.into(),
             Dtype::I64 => module.getattr(intern!(py, "int64"))?.into(),
@@ -3303,11 +3302,11 @@ fn get_pydtype(
                     module.getattr(intern!(py, "bool"))?.into()
                 }
             }
-            Dtype::F8_E4M3 => module.getattr(intern!(py, "float8_e4m3fn"))?.into(),
-            Dtype::F8_E4M3FNUZ => module.getattr(intern!(py, "float8_e4m3fnuz"))?.into(),
-            Dtype::F8_E5M2 => module.getattr(intern!(py, "float8_e5m2"))?.into(),
-            Dtype::F8_E5M2FNUZ => module.getattr(intern!(py, "float8_e5m2fnuz"))?.into(),
-            Dtype::F8_E8M0 => module.getattr(intern!(py, "float8_e8m0fnu"))?.into(),
+            Dtype::F8_E4M3 => registered_dtype(intern!(py, "float8_e4m3fn"))?.into(),
+            Dtype::F8_E4M3FNUZ => registered_dtype(intern!(py, "float8_e4m3fnuz"))?.into(),
+            Dtype::F8_E5M2 => registered_dtype(intern!(py, "float8_e5m2"))?.into(),
+            Dtype::F8_E5M2FNUZ => registered_dtype(intern!(py, "float8_e5m2fnuz"))?.into(),
+            Dtype::F8_E8M0 => registered_dtype(intern!(py, "float8_e8m0fnu"))?.into(),
             Dtype::F4 => module.getattr(intern!(py, "float4_e2m1fn_x2"))?.into(),
             Dtype::C64 => module.getattr(intern!(py, "complex64"))?.into(),
             dtype => {
