@@ -234,10 +234,14 @@ def load_model(
     missing = set(missing)
     for to_remove_group in to_removes.values():
         for to_remove in to_remove_group:
-            if to_remove not in missing:
-                unexpected.append(to_remove)
-            else:
+            if to_remove in missing:
                 missing.remove(to_remove)
+            elif to_remove in state_dict:
+                # The alias was removed because it shares storage, but the file
+                # still contains that name. Docstring: unexpected names are on
+                # the file. A name that is absent, and that PyTorch filled in
+                # itself (BatchNorm num_batches_tracked), is not unexpected.
+                unexpected.append(to_remove)
     if strict and (missing or unexpected):
         missing_keys = ", ".join([f'"{k}"' for k in sorted(missing)])
         unexpected_keys = ", ".join([f'"{k}"' for k in sorted(unexpected)])
