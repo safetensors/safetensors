@@ -81,6 +81,11 @@ jobs:
           python-version: ${{ matrix.version.python }}
           architecture: ${{ matrix.version.arch }}
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+
       - name: Lint with RustFmt
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -- --check
@@ -90,7 +95,6 @@ jobs:
 
       - name: Install (torch)
         run: |
-          pip install uv
           uv pip install ${{ matrix.version.numpy }} ${{ matrix.version.torch }}
         shell: bash
 
