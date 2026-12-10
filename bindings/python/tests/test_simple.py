@@ -1,5 +1,6 @@
 import errno
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -327,6 +328,24 @@ class ReadmeTestCase(unittest.TestCase):
         self.assertEqual(spec.data_len, 32)
         loaded = load(serialize({"test": spec}))
         np.testing.assert_array_equal(loaded["test"], np.arange(4))
+
+    def test_tensor_spec_float6_round_trip(self):
+        shape = [4]
+        data = b"\x00\x01\x02"
+        for dtype, header_dtype in (
+            ("float6_e2m3fn", "F6_E2M3"),
+            ("float6_e3m2fn", "F6_E3M2"),
+        ):
+            with self.subTest(dtype=dtype):
+                spec = TensorSpec(dtype=dtype, shape=shape, data=data)
+                encoded = serialize({"test": spec})
+                header_size = int.from_bytes(encoded[:8], "little")
+                header = json.loads(encoded[8 : 8 + header_size])
+                self.assertEqual(header["test"]["dtype"], header_dtype)
+                self.assertEqual(
+                    deserialize(encoded),
+                    [("test", {"dtype": header_dtype, "shape": shape, "data": data})],
+                )
 
     def test_torch_slice(self):
         A = torch.randn((10, 5))

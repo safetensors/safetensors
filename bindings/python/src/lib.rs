@@ -176,6 +176,8 @@ fn parse_dtype_str(dtype: &str) -> PyResult<Dtype> {
         "float8_e5m2" => Dtype::F8_E5M2,
         "float8_e5m2fnuz" => Dtype::F8_E5M2FNUZ,
         "float8_e8m0fnu" => Dtype::F8_E8M0,
+        "float6_e2m3fn" => Dtype::F6_E2M3,
+        "float6_e3m2fn" => Dtype::F6_E3M2,
         "float4_e2m1fn_x2" => Dtype::F4,
         "complex64" => Dtype::C64,
         other => {
@@ -183,7 +185,7 @@ fn parse_dtype_str(dtype: &str) -> PyResult<Dtype> {
                 "Unknown dtype {other:?}. Supported dtypes: bool, int8, uint8, int16, uint16, \
                  int32, uint32, int64, uint64, float16, float32, float64, bfloat16, \
                  float8_e4m3fn, float8_e4m3fnuz, float8_e5m2, float8_e5m2fnuz, float8_e8m0fnu, \
-                 float4_e2m1fn_x2, complex64",
+                 float6_e2m3fn, float6_e3m2fn, float4_e2m1fn_x2, complex64",
             )));
         }
     })
