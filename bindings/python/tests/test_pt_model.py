@@ -188,6 +188,13 @@ class TorchModelTestCase(unittest.TestCase):
         for k, v in model2.state_dict().items():
             torch.testing.assert_close(v, state_dict[k])
 
+    def test_load_shared_batchnorm(self):
+        # BatchNorm fills in a missing `num_batches_tracked` on its own
+        model = torch.nn.ModuleDict({"encoder": torch.nn.BatchNorm1d(4)})
+        model["prior"] = model["encoder"]
+        save_model(model, "tmp_bn.safetensors")
+        load_model(copy.deepcopy(model), "tmp_bn.safetensors")
+
     def test_workaround_works_with_different_on_file_names(self):
         model = Model()
         state_dict = model.state_dict()
