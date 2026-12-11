@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import torch
 from safetensors import (
     TensorSpec,
+    _reject_metadata_tensor_name,
     deserialize,
     safe_open,
     serialize,
@@ -277,7 +278,11 @@ def save(
     byte_data = save(tensors)
     ```
     """
-    serialized = serialize(_flatten(tensors), metadata=metadata)
+    _reject_metadata_tensor_name(tensors)
+    keep_references_alive = []  # to avoid garbage collection of temporary numpy arrays while we write to disk
+    serialized = serialize(
+        _flatten_as_ptr(tensors, keep_references_alive), metadata=metadata
+    )
     result = bytes(serialized)
     return result
 
@@ -316,7 +321,11 @@ def save_file(
     save_file(tensors, "model.safetensors")
     ```
     """
-    serialize_file(_flatten(tensors), filename, metadata=metadata)
+    _reject_metadata_tensor_name(tensors)
+    keep_references_alive = []  # to avoid garbage collection of temporary numpy arrays while we write to disk
+    serialize_file(
+        _flatten_as_ptr(tensors, keep_references_alive), filename, metadata=metadata
+    )
 
 
 def load_file(
