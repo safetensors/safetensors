@@ -560,7 +560,7 @@ mod tests {
     use super::{LoadPlan, Memory, Scatter, Span};
     #[cfg(target_os = "linux")]
     use crate::engine::file::{
-        DirectFile,
+        FileHandle,
         tests::{evict, random_file},
     };
     use crate::engine::{
@@ -915,7 +915,7 @@ mod tests {
         let mut expected = slice_bytes(&data[offset..], &[64, 300], 2, &intervals);
         expected.extend_from_slice(&data[offset + tensor..]);
         for (direct, cold) in [(Some(true), true), (Some(false), false)] {
-            let source = DirectFile::new(file.clone(), direct, true);
+            let source = FileHandle::new(file.clone(), direct, true);
             if cold {
                 evict(&file);
             }
