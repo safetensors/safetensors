@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 
 import torch
@@ -474,6 +475,100 @@ class LoadTestCase(unittest.TestCase):
         weights = load_file(self.sf_filename)
         self.assertEqual(weights["test"].device, torch.device("cpu"))
         torch.set_default_device(torch.device("cpu"))
+
+    def test_empty_tensor_cpu_under_non_cpu_default_device(self):
+        tensors = {
+            "empty": torch.empty(0, dtype=torch.float32),
+            "empty_2d": torch.empty((2, 0), dtype=torch.int64),
+            "full": torch.tensor([1.0, 2.0], dtype=torch.float32),
+        }
+        binary = save(tensors)
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as tmp:
+            save_file(tensors, tmp.name)
+
+            with torch.device("meta"):
+                reloaded_bytes = load(binary)
+                for name, expected in tensors.items():
+                    self.assertEqual(
+                        reloaded_bytes[name].device, torch.device("cpu"), name
+                    )
+                    self.assertEqual(reloaded_bytes[name].dtype, expected.dtype, name)
+                    self.assertEqual(reloaded_bytes[name].shape, expected.shape, name)
+                self.assertTrue(
+                    torch.equal(reloaded_bytes["full"], tensors["full"].cpu())
+                )
+
+                for backend in ("mmap", "pread"):
+                    reloaded = load_file(tmp.name, device="cpu", backend=backend)
+                    for name, expected in tensors.items():
+                        self.assertEqual(
+                            reloaded[name].device,
+                            torch.device("cpu"),
+                            f"{backend}:{name}",
+                        )
+                        self.assertEqual(
+                            reloaded[name].dtype, expected.dtype, f"{backend}:{name}"
+                        )
+                        self.assertEqual(
+                            reloaded[name].shape, expected.shape, f"{backend}:{name}"
+                        )
+                    self.assertTrue(
+                        torch.equal(reloaded["full"], tensors["full"].cpu())
+                    )
+
+                    with safe_open(
+                        tmp.name, framework="pt", device="cpu", backend=backend
+                    ) as f:
+                        for name, expected in tensors.items():
+                            got = f.get_tensor(name)
+                            self.assertEqual(
+                                got.device,
+                                torch.device("cpu"),
+                                f"{backend}:get_tensor:{name}",
+                            )
+                            self.assertEqual(
+                                got.shape,
+                                expected.shape,
+                                f"{backend}:get_tensor:{name}",
+                            )
+
+                        sliced_empty = f.get_slice("empty")[:]
+                        self.assertEqual(
+                            sliced_empty.device,
+                            torch.device("cpu"),
+                            f"{backend}:slice:empty",
+                        )
+                        self.assertEqual(sliced_empty.shape, (0,))
+
+                        sliced_empty_2d = f.get_slice("empty_2d")[1:, :]
+                        self.assertEqual(
+                            sliced_empty_2d.device,
+                            torch.device("cpu"),
+                            f"{backend}:slice:empty_2d",
+                        )
+                        self.assertEqual(sliced_empty_2d.shape, (1, 0))
+
+                        sliced_full = f.get_slice("full")[:1]
+                        self.assertEqual(
+                            sliced_full.device,
+                            torch.device("cpu"),
+                            f"{backend}:slice:full",
+                        )
+                        self.assertTrue(
+                            torch.equal(sliced_full, torch.tensor([1.0], device="cpu"))
+                        )
+
+            try:
+                torch.set_default_device("meta")
+                reloaded_default = load(binary)
+                for name in tensors:
+                    self.assertEqual(
+                        reloaded_default[name].device,
+                        torch.device("cpu"),
+                        f"default_device:{name}",
+                    )
+            finally:
+                torch.set_default_device("cpu")
 
     @unittest.skipIf(not torch.cuda.is_available(), "Cuda is not available")
     def test_deserialization_safe_gpu(self):

@@ -2656,7 +2656,12 @@ impl PySafeSlice {
                 let torch = get_module(py, &TORCH_MODULE)?;
                 let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
                 let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
-                let kwargs = [(intern!(py, "dtype"), torch_uint8)].into_py_dict(py)?;
+                let cpu_device: Py<PyAny> = "cpu".into_pyobject(py)?.into();
+                let kwargs = [
+                    (intern!(py, "dtype"), torch_uint8),
+                    (intern!(py, "device"), cpu_device),
+                ]
+                .into_py_dict(py)?;
                 let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                 let shape = self.info.shape.to_vec();
                 let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
@@ -3182,7 +3187,11 @@ fn create_tensor<'a>(
             // let zeros = module.getattr(intern!(py, "zeros"))?;
             let shape: Py<PyAny> = shape.clone().into_pyobject(py)?.into();
             let args = (shape,);
-            let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(intern!(py, "dtype"), dtype)?;
+            if !is_numpy {
+                kwargs.set_item(intern!(py, "device"), "cpu")?;
+            }
             module.call_method("zeros", args, Some(&kwargs))?
         } else {
             // let frombuffer = module.getattr(intern!(py, "frombuffer"))?;
