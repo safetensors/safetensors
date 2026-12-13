@@ -355,20 +355,36 @@ pub type SliceByteRanges = Vec<(usize, usize)>;
 /// Post-slice tensor shape (element counts per dim).
 pub type SlicedShape = Vec<usize>;
 
-/// Resolve a `(start, stop)` half-open element range from slice bounds,
-/// defaulting unbounded ends to `0` and `dim`.
-fn narrow_bounds(left: &Bound<usize>, right: &Bound<usize>, dim: usize) -> (usize, usize) {
-    let start = match left {
-        Bound::Unbounded => 0,
-        Bound::Included(s) => *s,
-        Bound::Excluded(s) => *s + 1,
-    };
-    let stop = match right {
-        Bound::Unbounded => dim,
-        Bound::Included(s) => *s + 1,
-        Bound::Excluded(s) => *s,
-    };
-    (start, stop)
+impl TensorIndexer {
+    /// Resolve the half-open element range and step for one dimension.
+    fn bounds(
+        &self,
+        dim_index: usize,
+        dim_size: usize,
+    ) -> Result<(usize, usize, usize), InvalidSlice> {
+        let (left, right, step) = match *self {
+            Self::Select(i) => (Bound::Included(i), Bound::Included(i), 1),
+            Self::Narrow(left, right, step) => (left, right, step.get()),
+        };
+        let after = |i: usize| {
+            i.checked_add(1).ok_or(InvalidSlice::SliceOutOfRange {
+                dim_index,
+                asked: i,
+                dim_size,
+            })
+        };
+        let start = match left {
+            Bound::Unbounded => 0,
+            Bound::Included(i) => i,
+            Bound::Excluded(i) => after(i)?,
+        };
+        let stop = match right {
+            Bound::Unbounded => dim_size,
+            Bound::Included(i) => after(i)?,
+            Bound::Excluded(i) => i,
+        };
+        Ok((start, stop, step))
+    }
 }
 
 /// Compute the byte ranges and post-slice shape for a slicing operation
@@ -398,13 +414,7 @@ pub fn slice_byte_ranges(
             newshape.push(dim);
         } else {
             let slice = &slices[i];
-            let (start, stop, step) = match slice {
-                TensorIndexer::Select(s) => (*s, *s + 1, 1),
-                TensorIndexer::Narrow(left, right, step) => {
-                    let (start, stop) = narrow_bounds(left, right, dim);
-                    (start, stop, step.get())
-                }
-            };
+            let (start, stop, step) = slice.bounds(i, dim)?;
             let is_select = matches!(slice, TensorIndexer::Select(_));
             // A narrow may start at `dim` and select nothing, e.g. `[0:0]` on an empty dim.
             let start_oob = if is_select { start >= dim } else { start > dim };
@@ -574,15 +584,10 @@ pub fn slice_layout(
         };
         let mut kept: Vec<Range<usize>> = Vec::with_capacity(indexers.len());
         for indexer in indexers {
-            let (start, stop) = match indexer {
-                TensorIndexer::Select(s) => (*s, s.saturating_add(1)),
-                TensorIndexer::Narrow(left, right, step) => {
-                    if step.get() != 1 {
-                        return Err(InvalidSlice::SteppedSlice { dim_index: i });
-                    }
-                    narrow_bounds(left, right, dim)
-                }
-            };
+            if matches!(indexer, TensorIndexer::Narrow(_, _, step) if step.get() != 1) {
+                return Err(InvalidSlice::SteppedSlice { dim_index: i });
+            }
+            let (start, stop, _) = indexer.bounds(i, dim)?;
             if start >= dim || stop > dim {
                 return Err(InvalidSlice::SliceOutOfRange {
                     dim_index: i,
@@ -793,10 +798,7 @@ mod layout_tests {
                 Some(list) => list
                     .iter()
                     .flat_map(|ix| {
-                        let (start, stop) = match ix {
-                            TensorIndexer::Select(s) => (*s, *s + 1),
-                            TensorIndexer::Narrow(l, r, _) => narrow_bounds(l, r, dim),
-                        };
+                        let (start, stop, _) = ix.bounds(i, dim).unwrap();
                         start..stop.max(start)
                     })
                     .collect(),
@@ -1110,6 +1112,38 @@ mod layout_tests {
 mod tests {
     use super::*;
     use crate::tensor::{Dtype, TensorView};
+
+    #[test]
+    fn test_slice_bound_overflow() {
+        for dim in [4, usize::MAX] {
+            let shape = [2, dim];
+            for indexer in [
+                TensorIndexer::Select(usize::MAX),
+                TensorIndexer::Narrow(
+                    Bound::Excluded(usize::MAX),
+                    Bound::Unbounded,
+                    NonZeroUsize::MIN,
+                ),
+                (..=usize::MAX).into(),
+            ] {
+                let expected = InvalidSlice::SliceOutOfRange {
+                    dim_index: 1,
+                    asked: usize::MAX,
+                    dim_size: dim,
+                };
+                let ranges = [(..).into(), indexer.clone()];
+                assert_eq!(
+                    slice_byte_ranges(Dtype::U8, &shape, &ranges).unwrap_err(),
+                    expected
+                );
+                let layout = [vec![(..).into()], vec![indexer]];
+                assert_eq!(
+                    slice_layout(Dtype::U8, &shape, &layout).unwrap_err(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_helpers() {
