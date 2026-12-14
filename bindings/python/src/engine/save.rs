@@ -9,7 +9,7 @@ use super::{
     file::write_file,
     memory::{Host, LoadPlan, Memory, Span},
     pool::{SLAB_SIZE, Slab, SlabPool},
-    transfer::{CHUNK_SIZE, Error, Source, Staged},
+    transfer::{CHUNK_SIZE, Error, Source, Staged, WriteAt},
 };
 
 /// The memory a tensor's address is in
@@ -34,6 +34,11 @@ impl Source for Memories {
             device.gather_into(&file, dst)?;
         }
         Ok(Staged::new(slab, 0, file))
+    }
+
+    fn push(&self, file: &Range<u64>, to: &dyn WriteAt) -> Result<bool, Error> {
+        // a chunk with bytes on a device is not all in host memory: it is staged
+        self.host.push(file, to)
     }
 }
 

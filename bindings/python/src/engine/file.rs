@@ -12,7 +12,7 @@ use super::{
 #[cfg(target_os = "linux")]
 use super::{
     pool::SlabPool,
-    transfer::{CHUNK_SIZE, Plan, Sink, transfer},
+    transfer::{CHUNK_SIZE, Plan, Sink, WriteAt, transfer},
 };
 
 /// The largest alignment of offset, length and buffer a direct read may need
@@ -146,6 +146,18 @@ impl Sink for FileHandle {
         }
         self.file.write_all_at(staged.bytes(), offset)?;
         Ok(())
+    }
+
+    fn unstaged(&self) -> Option<&dyn WriteAt> {
+        // a direct write needs the alignment of a slab
+        self.direct().is_none().then_some(self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WriteAt for FileHandle {
+    fn write_at(&self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+        self.file.write_all_at(src, offset)
     }
 }
 

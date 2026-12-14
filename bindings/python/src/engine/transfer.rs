@@ -1,6 +1,7 @@
 //! Every transfer between a file and memory is one pipeline: a worker takes a
 //! slab from a [`SlabPool`], fills it with a chunk of the file from a
 //! [`Source`], and drains it to a [`Sink`], until the [`Plan`]'s chunks run out.
+//! A chunk skips the slab when one side can read or write it where it is.
 
 use std::{
     fmt::Display,
@@ -102,11 +103,24 @@ pub trait Source: Send + Sync {
     fn unstaged(&self) -> Option<&dyn ReadAt> {
         None
     }
+
+    /// Writes the chunk at `file` to `to` straight from where it is, if this
+    /// source can: `false` when the chunk has to be staged.
+    fn push(&self, _file: &Range<u64>, _to: &dyn WriteAt) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// Bytes read from an offset into memory the caller picks
 pub trait ReadAt: Sync {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()>;
+}
+
+/// Bytes written at an offset from memory the caller picks
+pub trait WriteAt: Sync {
+    // only Linux has a memory that writes
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn write_at(&self, offset: u64, src: &[u8]) -> std::io::Result<()>;
 }
 
 /// Where a transfer writes chunks to
@@ -124,6 +138,12 @@ pub trait Sink: Send + Sync {
     /// sink can: `false` when the chunk has to be staged.
     fn pull(&self, _file: &Range<u64>, _from: &dyn ReadAt) -> Result<bool, Error> {
         Ok(false)
+    }
+
+    /// A way to write bytes straight from where they are, when staging them in
+    /// a slab first would only add a copy.
+    fn unstaged(&self) -> Option<&dyn WriteAt> {
+        None
     }
 
     /// The transfer stopped: a worker in [`Self::wait_ready`] returns
@@ -212,6 +232,11 @@ pub fn work(plan: &Plan, from: &impl Source, to: &impl Sink, pool: &Arc<SlabPool
         let moved = to.wait_ready(file).and_then(|()| {
             if let Some(reader) = from.unstaged()
                 && to.pull(file, reader)?
+            {
+                return Ok(());
+            }
+            if let Some(writer) = to.unstaged()
+                && from.push(file, writer)?
             {
                 return Ok(());
             }

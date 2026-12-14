@@ -29,7 +29,7 @@ use std::{
 
 use super::{
     pool::Slab,
-    transfer::{Error, Fence, ReadAt, Sink, Source, Staged},
+    transfer::{Error, Fence, ReadAt, Sink, Source, Staged, WriteAt},
 };
 use safetensors::slice::StridedCopy;
 
@@ -379,6 +379,22 @@ pub trait Gather: Send + Sync {
     /// Each source is valid for reads of the bytes its copy covers, in this
     /// memory, until the call returns.
     unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error>;
+
+    /// Writes a chunk straight from its sources as `copies` say, destinations
+    /// being offsets from `start` in `to`, if this memory gives writes: `false`
+    /// when the chunk has to be staged.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::gather`].
+    unsafe fn push(
+        &self,
+        _to: &dyn WriteAt,
+        _start: u64,
+        _copies: &[StridedCopy],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
 }
 
 /// Host memory, copied by the worker
@@ -394,6 +410,25 @@ impl Gather for Host {
             dst[c.dst..c.dst + c.width].copy_from_slice(src);
         }
         Ok(())
+    }
+
+    unsafe fn push(
+        &self,
+        to: &dyn WriteAt,
+        start: u64,
+        copies: &[StridedCopy],
+    ) -> Result<bool, Error> {
+        // a write per small tensor costs more than a copy
+        if copies.len() > MAX_UNSTAGED {
+            return Ok(false);
+        }
+        for c in copies {
+            debug_assert_eq!(c.height, 1);
+            // SAFETY: the caller keeps `c.src` readable for `c.width` bytes
+            let src = unsafe { std::slice::from_raw_parts(c.src as *const u8, c.width) };
+            to.write_at(start + c.dst as u64, src)?;
+        }
+        Ok(true)
     }
 }
 
@@ -422,7 +457,7 @@ impl Scatter for Host {
         copies: &[StridedCopy],
     ) -> Result<bool, Error> {
         // a read per row of a gather, or per small tensor, costs more than a copy
-        if copies.len() > MAX_READS || copies.iter().any(|c| c.height != 1) {
+        if copies.len() > MAX_UNSTAGED || copies.iter().any(|c| c.height != 1) {
             return Ok(false);
         }
         for c in copies {
@@ -434,8 +469,8 @@ impl Scatter for Host {
     }
 }
 
-/// The most reads [`Host`] makes for a chunk in place of staging it
-const MAX_READS: usize = 16;
+/// The most reads or writes [`Host`] makes for a chunk in place of staging it
+const MAX_UNSTAGED: usize = 16;
 
 /// A chunk's copies once issued: their fence, `None` when they completed
 /// in [`Scatter::scatter`]
@@ -618,13 +653,19 @@ impl<S: Scatter> Memory<S> {
 }
 
 impl<S: Gather> Memory<S> {
-    /// Copies the bytes of `file` its spans hold to `dst`, leaving the rest.
-    pub fn gather_into(&self, file: &Range<u64>, dst: &mut [u8]) -> Result<(), Error> {
+    /// The copies that bring the bytes of `file` its spans hold into a buffer
+    /// holding `file`
+    fn copies_from(&self, file: &Range<u64>) -> Result<Vec<StridedCopy>, Error> {
         let spans = self.plan.spans_in(file);
         self.wait_provided(spans.end)?;
-        let copies: Vec<StridedCopy> = spans
+        Ok(spans
             .filter_map(|s| self.plan.copy_from(s, file, self.dest(s).addr))
-            .collect();
+            .collect())
+    }
+
+    /// Copies the bytes of `file` its spans hold to `dst`, leaving the rest.
+    pub fn gather_into(&self, file: &Range<u64>, dst: &mut [u8]) -> Result<(), Error> {
+        let copies = self.copies_from(file)?;
         // SAFETY: [`Memory::provide`] requires each address readable for its
         // span's bytes until the transfer returns, which each copy is within
         unsafe { self.space.gather(dst, &copies) }
@@ -636,6 +677,17 @@ impl<S: Gather> Source for Memory<S> {
         let len = (file.end - file.start) as usize;
         self.gather_into(&file, &mut slab[..len])?;
         Ok(Staged::new(slab, 0, file))
+    }
+
+    fn push(&self, file: &Range<u64>, to: &dyn WriteAt) -> Result<bool, Error> {
+        let copies = self.copies_from(file)?;
+        // bytes its spans do not hold would be left unwritten
+        let held: usize = copies.iter().map(|c| c.width).sum();
+        if held as u64 != file.end - file.start {
+            return Ok(false);
+        }
+        // SAFETY: as in [`Self::gather_into`]
+        unsafe { self.space.push(to, file.start, &copies) }
     }
 }
 
@@ -1185,5 +1237,39 @@ mod tests {
             let expected: Vec<u8> = (window.start as u8..window.end as u8).collect();
             assert_eq!(staged.bytes(), expected, "{window:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_memory_pushes_only_chunks_it_holds() {
+        use crate::engine::transfer::WriteAt;
+
+        struct Written(Mutex<Vec<(u64, Vec<u8>)>>);
+        impl WriteAt for Written {
+            fn write_at(&self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+                self.0.lock().unwrap().push((offset, src.to_vec()));
+                Ok(())
+            }
+        }
+        // two tensors with a gap between them at 5..7
+        let tensors: [Vec<u8>; 2] = [(0..5).collect(), (7..12).collect()];
+        let plan = LoadPlan::new(
+            vec![sp(0, 5), sp(7, 12)],
+            vec![None; 2],
+            0,
+            NonZeroUsize::new(4).unwrap(),
+        );
+        let memory = Memory::new(plan, super::Host);
+        // SAFETY: each tensor outlives `memory`
+        unsafe { memory.provide(tensors.iter().map(|t| t.as_ptr() as u64), None) };
+        let to = Written(Mutex::new(Vec::new()));
+        assert!(memory.push(&(1..4), &to).unwrap());
+        assert!(memory.push(&(8..12), &to).unwrap());
+        assert!(!memory.push(&(3..8), &to).unwrap());
+        assert!(!memory.push(&(5..7), &to).unwrap());
+        assert_eq!(
+            *to.0.lock().unwrap(),
+            [(1, vec![1, 2, 3]), (8, vec![8, 9, 10, 11])]
+        );
     }
 }
