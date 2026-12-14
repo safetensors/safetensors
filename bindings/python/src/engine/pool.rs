@@ -27,6 +27,43 @@ pub unsafe trait Backing: Send + Sync {
     fn size(&self) -> usize;
 }
 
+/// Zeroed host memory, aligned to [`DIRECT_ALIGN`]
+#[cfg(any(test, target_os = "linux"))]
+pub struct HostMemory {
+    _bytes: Vec<u8>,
+    /// of the aligned start in `_bytes`, taken with `as_mut_ptr`
+    addr: usize,
+    size: usize,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl HostMemory {
+    pub fn new(size: usize) -> Self {
+        let padded = size.checked_add(DIRECT_ALIGN).expect("pool size overflows");
+        let mut bytes = vec![0; padded];
+        // `align_offset` may decline to align, the address cannot
+        let addr = (bytes.as_mut_ptr() as usize).next_multiple_of(DIRECT_ALIGN);
+        Self {
+            _bytes: bytes,
+            addr,
+            size,
+        }
+    }
+}
+
+// SAFETY: `size` bytes at `addr` in `_bytes`, which is neither resized nor
+// accessed otherwise until dropped
+#[cfg(any(test, target_os = "linux"))]
+unsafe impl Backing for HostMemory {
+    fn ptr(&self) -> *mut u8 {
+        self.addr as *mut u8
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+}
+
 struct Slot {
     offset: usize,
     /// what may still read the slab
@@ -94,6 +131,13 @@ pub struct SlabPool {
 }
 
 impl SlabPool {
+    /// A pool of `slabs` slabs of `slab_size` bytes in host memory
+    #[cfg(any(test, target_os = "linux"))]
+    pub fn host(slabs: usize, slab_size: usize) -> Arc<Self> {
+        let size = slabs.checked_mul(slab_size).expect("pool size overflows");
+        Self::new(Box::new(HostMemory::new(size)), slab_size)
+    }
+
     /// A pool of the slabs of `slab_size` bytes that fit in `backing`
     pub fn new(backing: Box<dyn Backing>, slab_size: usize) -> Arc<Self> {
         let free = (0..backing.size() / slab_size)
@@ -148,27 +192,8 @@ pub(crate) mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use super::{Backing, SlabPool};
+    use super::SlabPool;
     use crate::engine::transfer::{Error, Fence};
-
-    /// `slabs` slabs of `slab_size` bytes on the heap, leaked
-    pub(crate) fn heap_pool(slabs: usize, slab_size: usize) -> Arc<SlabPool> {
-        struct Leaked(usize, usize);
-        // SAFETY: the bytes at `self.0` are leaked: they live forever, used by the pool alone
-        unsafe impl Backing for Leaked {
-            fn ptr(&self) -> *mut u8 {
-                self.0 as *mut u8
-            }
-            fn size(&self) -> usize {
-                self.1
-            }
-        }
-        let bytes = vec![0u8; slabs * slab_size].leak();
-        SlabPool::new(
-            Box::new(Leaked(bytes.as_mut_ptr() as usize, bytes.len())),
-            slab_size,
-        )
-    }
 
     struct Flag(AtomicBool);
 
@@ -181,7 +206,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_slab_is_leased_again_once_its_fence_completed() {
-        let pool = heap_pool(1, 64);
+        let pool = SlabPool::host(1, 64);
         let fence = Arc::new(Flag(AtomicBool::new(false)));
         let mut slab = pool.acquire().unwrap();
         slab[..3].copy_from_slice(b"abc");

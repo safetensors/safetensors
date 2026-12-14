@@ -316,10 +316,10 @@ pub trait Gather: Send + Sync {
 }
 
 /// Host memory, copied by the worker
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub struct Host;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl Gather for Host {
     unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
         for c in copies {
@@ -568,7 +568,7 @@ mod tests {
         pool::SLAB_SIZE,
     };
     use crate::engine::{
-        pool::{Slab, tests::heap_pool},
+        pool::{Slab, SlabPool},
         transfer::{Error, Fence, Plan, Source, Staged, work},
     };
     use safetensors::Dtype;
@@ -984,7 +984,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0xAA; 29]);
         let memory = Memory::new(plan, Buffer { bytes, fail: false });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 7));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 7));
         let file = Bytes((0..60).collect());
         std::thread::scope(|s| {
             let worker = s.spawn(|| work(&transfer, &file, &memory, &pool));
@@ -1012,7 +1012,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0; 40]);
         let memory = Memory::new(plan, Buffer { bytes, fail: true });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 8));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 8));
         let file = Bytes(vec![1; 40]);
         // SAFETY: an offset in the buffer, which `memory` holds
         unsafe { memory.provide([0].into_iter(), None) };
@@ -1040,7 +1040,7 @@ mod tests {
         let memory = Memory::new(plan, super::Host);
         // SAFETY: each tensor outlives `memory`
         unsafe { memory.provide(tensors.iter().map(|t| t.as_ptr() as u64), None) };
-        let pool = heap_pool(1, 16);
+        let pool = SlabPool::host(1, 16);
         for window in [0..12, 0..3, 3..9, 5..6, 11..12] {
             let staged = memory
                 .fill(window.clone(), pool.acquire().unwrap())
