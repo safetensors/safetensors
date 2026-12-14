@@ -8,13 +8,13 @@
 //! caller (one at a time)
 //!   Feed::provide(dsts, stream)          the next spans' destinations, in plan
 //!                                        order, and an event on `stream`
-//! worker threads, transfer::work from the DirectFile to the Memory
+//! worker threads, transfer::work from the FileHandle to the Memory
 //!   c = the Plan's next chunk            next entry of LoadPlan::chunks
 //!   Memory::wait_ready(c)                c's spans provided (condvar), then
 //!                                        the events of their batches
 //!   slab = SlabPool::acquire()           a pinned host slab from the shared
 //!                                        pool; waits for its previous copy
-//!   DirectFile::fill(c, slab)            one read per chunk
+//!   FileHandle::fill(c, slab)            one read per chunk
 //!   Memory::drain -> CudaDevice::scatter one memcpyAsync per run of adjacent
 //!                                        destinations, on the device stream;
 //!                                        memcpy2DAsync for strided rows;
@@ -42,7 +42,7 @@ use std::{
 use super::{
     cuda::{CudaApi, CudaError, api},
     cuda_memory::{CudaDevice, CudaEvent, MAX_DEVICES, pinned_pool},
-    file::DirectFile,
+    file::FileHandle,
     memory::{LoadPlan, Memory, Span},
     pool::SlabPool,
     transfer::{self, CHUNK_SIZE, Error, Fence, Plan, Sink},
@@ -116,7 +116,7 @@ impl From<std::io::Error> for LoaderError {
 }
 
 struct LoaderInner<D> {
-    source: DirectFile,
+    source: FileHandle,
     memory: Memory<CudaDevice>,
     pool: Arc<SlabPool>,
     /// the plan's chunks as the workers claim them, and the first error
@@ -309,7 +309,7 @@ impl<D: Send + 'static> Loader<D> {
         let threads = threads.clamp(1, chunks.len().max(1));
         let pool = cuda_api.with_device(device, |_| pinned_pool(cuda_api))?;
         let inner = Arc::new(LoaderInner {
-            source: DirectFile::new(file, direct, pool.aligned()),
+            source: FileHandle::new(file, direct, pool.aligned()),
             transfer: Plan::new(chunks),
             owners: (0..memory.spans()).map(|_| Mutex::new(None)).collect(),
             memory,
