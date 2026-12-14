@@ -17,9 +17,9 @@ use pyo3::sync::{OnceLockExt, PyOnceLock};
 use pyo3::types::IntoPyDict;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyList, PySlice, PyTuple};
 use pyo3::{PyErr, intern};
-use safetensors::View;
 use safetensors::slice::{InvalidSlice, TensorIndexer, slice_layout};
 use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
+use safetensors::{SafeTensorError, View};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -1169,15 +1169,22 @@ impl Open {
 
         let (buffer, header) = Python::attach(|py| {
             py.detach(|| -> std::io::Result<_> {
+                if backend == Backend::Pread {
+                    // A copy-on-write mapping charges Windows commit for the entire file.
+                    let len = file.metadata()?.len();
+                    let header = SafeTensors::read_metadata_from_reader(&*file, len);
+                    return Ok((None, header));
+                }
                 // SAFETY: Mmap is used to prevent allocating in Rust
                 // before making a copy within Python.
                 let buffer = unsafe { MmapOptions::new().map_copy_read_only(&*file)? };
                 let header = SafeTensors::read_metadata(&buffer);
-                Ok((buffer, header))
+                Ok((Some(buffer), header))
             })
         })?;
-        let (n, metadata) = header.map_err(|e| {
-            SafetensorError::new_err(format!("Error while deserializing header: {e}"))
+        let (n, metadata) = header.map_err(|e| match e {
+            SafeTensorError::IoError(err) => os_error(&err, &filename),
+            _ => SafetensorError::new_err(format!("Error while deserializing header: {e}")),
         })?;
 
         let offset = n + 8;
@@ -1200,7 +1207,7 @@ impl Open {
             Ok(())
         })?;
 
-        if backend == Backend::Pread {
+        let Some(buffer) = buffer else {
             disable_page_cache_macos(&file);
             return Ok(Self {
                 metadata,
@@ -1210,7 +1217,7 @@ impl Open {
                 storage: Arc::new(Storage::Pread(file.clone())),
                 file,
             });
-        }
+        };
 
         let storage = match &framework {
             Framework::Paddle => Python::attach(|py| -> PyResult<Storage> {
