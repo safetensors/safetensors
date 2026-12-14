@@ -116,7 +116,7 @@ impl CudaDevice {
 }
 
 impl Scatter for CudaDevice {
-    fn scatter(
+    unsafe fn scatter(
         &self,
         staged: Staged,
         copies: &[StridedCopy],
