@@ -224,31 +224,36 @@ pub trait View {
     fn data_len(&self) -> usize;
 }
 
-fn prepare<S, V, I>(
+/// Builds the header of a file holding `data`, and returns it with `data` in
+/// file order. For each tensor, `spec` gives its [`TensorSpec`] and its size in
+/// bytes.
+fn prepare<S, T, I>(
     data: I,
     data_info: Option<HashMap<String, String>>,
-) -> Result<(PreparedData, Vec<V>), SafeTensorError>
+    spec: impl Fn(&T) -> Result<(TensorSpec, usize), SafeTensorError>,
+) -> Result<(PreparedData, Vec<T>), SafeTensorError>
 where
     S: AsRef<str> + Ord + Display,
-    V: View,
-    I: IntoIterator<Item = (S, V)>,
+    I: IntoIterator<Item = (S, T)>,
 {
+    let mut data = data
+        .into_iter()
+        .map(|(name, tensor)| spec(&tensor).map(|(spec, n)| (name, tensor, spec, n)))
+        .collect::<Result<Vec<_>, _>>()?;
     // Make sure we're sorting by descending dtype alignment
     // Then by name
-    let mut data: Vec<_> = data.into_iter().collect();
-    data.sort_by(|(lname, left), (rname, right)| {
-        right.dtype().cmp(&left.dtype()).then(lname.cmp(rname))
+    data.sort_by(|(lname, _, left, _), (rname, _, right, _)| {
+        right.dtype.cmp(&left.dtype).then(lname.cmp(rname))
     });
 
-    let mut tensors: Vec<V> = Vec::with_capacity(data.len());
+    let mut tensors: Vec<T> = Vec::with_capacity(data.len());
     let mut hmetadata = Vec::with_capacity(data.len());
     let mut offset = 0;
 
-    for (name, tensor) in data {
-        let n = tensor.data_len();
+    for (name, tensor, spec, n) in data {
         let tensor_info = TensorInfo {
-            dtype: tensor.dtype(),
-            shape: tensor.shape().to_vec(),
+            dtype: spec.dtype,
+            shape: spec.shape,
             data_offsets: (offset, offset + n),
         };
         offset += n;
@@ -295,7 +300,7 @@ pub fn serialize<
             ..
         },
         tensors,
-    ) = prepare(data, data_info)?;
+    ) = prepare(data, data_info, view_spec)?;
 
     let expected_size = N_LEN + header_bytes.len() + offset;
     let mut buffer: Vec<u8> = Vec::with_capacity(expected_size);
@@ -322,19 +327,57 @@ pub struct FileLayout {
     pub data_len: usize,
 }
 
-/// Computes the [`FileLayout`] that [`serialize`] would produce for the same arguments,
-/// without reading any tensor data: only `dtype`, `shape` and `data_len` are used.
+/// What the header says about a tensor, apart from where its bytes are
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorSpec {
+    /// The type of each element of the tensor
+    pub dtype: Dtype,
+    /// The shape of the tensor
+    pub shape: Vec<usize>,
+}
+
+impl TensorSpec {
+    /// The bytes a tensor of this dtype and shape takes
+    pub fn data_len(&self) -> Result<usize, SafeTensorError> {
+        data_len(self.dtype, &self.shape)
+    }
+}
+
+fn view_spec<V: View>(view: &V) -> Result<(TensorSpec, usize), SafeTensorError> {
+    let spec = TensorSpec {
+        dtype: view.dtype(),
+        shape: view.shape().to_vec(),
+    };
+    Ok((spec, view.data_len()))
+}
+
+fn data_len(dtype: Dtype, shape: &[usize]) -> Result<usize, SafeTensorError> {
+    let nbits = shape
+        .iter()
+        .filter(|&&d| d != 0)
+        .try_fold(dtype.bitsize(), |acc, &d| acc.checked_mul(d))
+        .ok_or(SafeTensorError::ValidationOverflow)?;
+    let nbits = if shape.contains(&0) { 0 } else { nbits };
+    if nbits % 8 != 0 {
+        return Err(SafeTensorError::MisalignedSlice);
+    }
+    Ok(nbits / 8)
+}
+
+/// Computes the [`FileLayout`] of a file holding `tensors`: the one [`serialize`]
+/// produces for tensors of these names, dtypes and shapes and the same `data_info`.
 /// The file is the header followed by each tensor's bytes at its range.
-pub fn file_layout<S, V, I>(
-    data: I,
+pub fn file_layout<S, I>(
+    tensors: I,
     data_info: Option<HashMap<String, String>>,
 ) -> Result<FileLayout, SafeTensorError>
 where
     S: AsRef<str> + Ord + Display,
-    V: View,
-    I: IntoIterator<Item = (S, V)>,
+    I: IntoIterator<Item = (S, TensorSpec)>,
 {
-    let (prepared, _) = prepare(data, data_info)?;
+    let (prepared, _) = prepare(tensors, data_info, |spec: &TensorSpec| {
+        Ok((spec.clone(), spec.data_len()?))
+    })?;
     Ok(prepared.layout())
 }
 
@@ -443,7 +486,7 @@ where
     V: View,
     I: IntoIterator<Item = (S, V)>,
 {
-    let (prepared, tensors) = prepare(data, data_info)?;
+    let (prepared, tensors) = prepare(data, data_info, view_spec)?;
 
     buffered_write_to_file(filename, prepared.n, &prepared.header_bytes, &tensors)?;
 
@@ -750,22 +793,7 @@ impl Metadata {
 
             // Bound non-zero dims even when a zero dim makes the tensor empty:
             // consumers still derive strides from them.
-            let nbits = info
-                .shape
-                .iter()
-                .filter(|&&d| d != 0)
-                .try_fold(info.dtype.bitsize(), |acc, &d| acc.checked_mul(d))
-                .ok_or(SafeTensorError::ValidationOverflow)?;
-            let nbits = if info.shape.contains(&0) { 0 } else { nbits };
-
-            if nbits % 8 != 0 {
-                return Err(SafeTensorError::MisalignedSlice);
-            }
-            let size = nbits
-                .checked_div(8)
-                .ok_or(SafeTensorError::ValidationOverflow)?;
-
-            if e - s != size {
+            if e - s != data_len(info.dtype, &info.shape)? {
                 return Err(SafeTensorError::TensorInvalidInfo);
             }
         }
@@ -1805,31 +1833,20 @@ mod tests {
         assert_eq!(&out[8..8 + header.len()], header);
     }
 
-    struct NoDataView(TensorView<'static>);
-
-    impl View for NoDataView {
-        fn dtype(&self) -> Dtype {
-            self.0.dtype()
-        }
-        fn shape(&self) -> &[usize] {
-            self.0.shape()
-        }
-        fn data(&self) -> Cow<'_, [u8]> {
-            panic!("layout must not read tensor data")
-        }
-        fn data_len(&self) -> usize {
-            self.0.data_len()
-        }
-    }
-
     fn check_layout(
         tensors: &[(&str, TensorView<'static>)],
         data_info: Option<HashMap<String, String>>,
     ) {
         let serialized =
             serialize(tensors.iter().map(|(k, v)| (*k, v)), data_info.clone()).unwrap();
-        let no_data = tensors.iter().map(|(k, v)| (*k, NoDataView(v.clone())));
-        let layout = file_layout(no_data, data_info).unwrap();
+        let specs = tensors.iter().map(|(k, v)| {
+            let spec = TensorSpec {
+                dtype: v.dtype(),
+                shape: v.shape().to_vec(),
+            };
+            (*k, spec)
+        });
+        let layout = file_layout(specs, data_info).unwrap();
 
         let (n, metadata) = SafeTensors::read_metadata(&serialized).unwrap();
         assert_eq!(layout.header, serialized[..N_LEN + n]);
@@ -1867,6 +1884,26 @@ mod tests {
         check_layout(&tensors, None);
         let data_info = HashMap::from([("format".to_string(), "pt".to_string())]);
         check_layout(&tensors, Some(data_info));
+    }
+
+    #[test]
+    fn test_layout_rejects_a_spec_no_bytes_fit() {
+        let half_byte = TensorSpec {
+            dtype: Dtype::F4,
+            shape: vec![3],
+        };
+        assert!(matches!(
+            file_layout([("t", half_byte)], None),
+            Err(SafeTensorError::MisalignedSlice)
+        ));
+        let too_large = TensorSpec {
+            dtype: Dtype::F64,
+            shape: vec![usize::MAX, 2],
+        };
+        assert!(matches!(
+            file_layout([("t", too_large)], None),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
     }
 
     #[test]
