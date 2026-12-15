@@ -1,6 +1,8 @@
 //! Every transfer between a file and memory is one pipeline: a worker takes a
 //! slab from a [`SlabPool`], fills it with a chunk of the file from a
 //! [`Source`], and drains it to a [`Sink`], until the [`Plan`]'s chunks run out.
+// on Windows only part of the engine is built; the rest waits for its loader
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::{
     fmt::Display,

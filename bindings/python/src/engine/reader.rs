@@ -16,11 +16,13 @@
 //!   Request::wait                       every piece landed, then their fences
 //! ```
 
+// on Windows, CUDA's device cache stays unused until the loader lands
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::{
     collections::HashMap,
     fs::File,
     ops::Range,
-    os::fd::AsRawFd,
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread::JoinHandle,
 };
@@ -28,16 +30,51 @@ use std::{
 use byte_mover::{Mover, Read};
 use safetensors::slice::StridedCopy;
 
+#[cfg(unix)]
 use super::{
     cuda::api,
     cuda_memory::{CudaDevice, pinned_pool},
+};
+use super::{
     file::{DIRECT_ALIGN, reopen_direct},
     memory::Scatter,
     pool::{Slab, SlabPool},
     transfer::{CHUNK_SIZE, Error, Fence, Staged},
 };
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(any(
+    target_os = "linux",
+    windows,
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 use super::{memory::Host, pool::SLAB_SIZE};
+
+/// The handle `byte_mover` reads through
+#[cfg(unix)]
+fn handle(file: &File) -> byte_mover::Handle {
+    use std::os::fd::AsRawFd;
+    file.as_raw_fd()
+}
+
+/// The handle `byte_mover` reads through
+#[cfg(windows)]
+fn handle(file: &File) -> byte_mover::Handle {
+    use std::os::windows::io::AsRawHandle;
+    file.as_raw_handle()
+}
+
+/// Whether the filesystem refused a direct read as invalid
+fn refused(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(libc::EINVAL);
+    // ERROR_INVALID_PARAMETER
+    #[cfg(windows)]
+    return e.raw_os_error() == Some(87);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
 
 /// Where a read's bytes go
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +109,7 @@ struct Shared {
 }
 
 struct Device {
+    #[cfg(unix)]
     space: CudaDevice,
     pool: Arc<SlabPool>,
 }
@@ -191,6 +229,7 @@ impl Reader {
         let chunk = CHUNK_SIZE.get() as u64;
         // where each range is staged, if it is, and the work queued on a
         // device's stream, looked up once per request
+        #[cfg(unix)]
         let mut queued: HashMap<(i32, u64), Ready> = HashMap::new();
         let mut routes = Vec::with_capacity(ranges.len());
         let mut pieces = 0;
@@ -212,21 +251,31 @@ impl Reader {
                     addr,
                     stream,
                 } => {
-                    let device = shared.device(index)?;
-                    let ready = match queued.get(&(index, stream)) {
-                        Some(ready) => ready.clone(),
-                        None => {
-                            let ready = device.space.queued(stream)?;
-                            queued.insert((index, stream), ready.clone());
-                            ready
-                        }
-                    };
-                    Ok(Staging {
-                        slabs: device.pool.clone(),
-                        device: Some(device),
-                        addr,
-                        ready,
-                    })
+                    #[cfg(unix)]
+                    {
+                        let device = shared.device(index)?;
+                        let ready = match queued.get(&(index, stream)) {
+                            Some(ready) => ready.clone(),
+                            None => {
+                                let ready = device.space.queued(stream)?;
+                                queued.insert((index, stream), ready.clone());
+                                ready
+                            }
+                        };
+                        Ok(Staging {
+                            slabs: device.pool.clone(),
+                            device: Some(device),
+                            addr,
+                            ready,
+                        })
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (index, addr, stream);
+                        return Err(Error::Other(
+                            "CUDA reads are not supported on this platform".into(),
+                        ));
+                    }
                 }
             };
             pieces += match route {
@@ -271,7 +320,7 @@ impl Reader {
                 Err(addr) => {
                     let read = Read {
                         id: next,
-                        fd: file.as_raw_fd(),
+                        fd: handle(&file),
                         offset: range.start,
                         dst: addr as *mut u8,
                         len: (range.end - range.start) as usize,
@@ -315,7 +364,7 @@ impl Reader {
                 };
                 let read = Read {
                     id: next,
-                    fd: direct.as_ref().unwrap_or(&file).as_raw_fd(),
+                    fd: handle(direct.as_ref().unwrap_or(&file)),
                     offset,
                     dst: slab.as_mut_ptr(),
                     len,
@@ -355,6 +404,7 @@ impl Drop for Reader {
 }
 
 impl Shared {
+    #[cfg(unix)]
     fn device(&self, device: i32) -> Result<Arc<Device>, Error> {
         let mut devices = self.devices.lock().unwrap();
         if let Some(device) = devices.get(&device) {
@@ -389,12 +439,17 @@ impl Shared {
     fn host_slabs(&self) -> Option<Arc<SlabPool>> {
         self.host_slabs
             .get_or_init(|| {
-                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+                #[cfg(any(
+                    target_os = "linux",
+                    windows,
+                    all(target_os = "macos", target_arch = "aarch64")
+                ))]
                 {
                     Some(SlabPool::host(self.depth, SLAB_SIZE))
                 }
                 #[cfg(not(any(
                     target_os = "linux",
+                    windows,
                     all(target_os = "macos", target_arch = "aarch64")
                 )))]
                 None
@@ -424,11 +479,11 @@ impl Shared {
         let mut piece = piece.expect("a piece the mover was given");
         // a filesystem that refuses a direct read after all: through the page cache
         if let (Err(err), Some(_), Some(staged)) = (&read, &piece.direct, &mut piece.staged)
-            && err.raw_os_error() == Some(libc::EINVAL)
+            && refused(err)
         {
             let again = Read {
                 id,
-                fd: piece.file.as_raw_fd(),
+                fd: handle(&piece.file),
                 offset: staged.file.start,
                 dst: staged.slab.as_mut_ptr(),
                 len: (staged.file.end - staged.file.start) as usize,
@@ -458,14 +513,19 @@ impl Shared {
                 };
                 let bytes = Staged::new(staged.slab, staged.head, staged.file);
                 match staged.device {
+                    #[cfg(unix)]
                     Some(device) => device.space.scatter(bytes, &[copy]),
+                    #[cfg(not(unix))]
+                    Some(_) => unreachable!("no device targets on this platform"),
                     #[cfg(any(
                         target_os = "linux",
+                        windows,
                         all(target_os = "macos", target_arch = "aarch64")
                     ))]
                     None => Host.scatter(bytes, &[copy]),
                     #[cfg(not(any(
                         target_os = "linux",
+                        windows,
                         all(target_os = "macos", target_arch = "aarch64")
                     )))]
                     None => unreachable!("no host slabs on this platform"),

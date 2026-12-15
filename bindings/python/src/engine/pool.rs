@@ -1,5 +1,7 @@
 //! Slabs: buffers a worker stages a chunk in, leased from a [`SlabPool`] cut
 //! from one [`Backing`] allocation.
+// on Windows only part of the engine is built; the rest waits for its loader
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::{
     collections::VecDeque,
