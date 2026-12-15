@@ -1,10 +1,15 @@
-use std::{fs::File, ops::Range, os::unix::fs::FileExt, sync::Arc};
+use std::fs::File;
+#[cfg(unix)]
+use std::{ops::Range, sync::Arc};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(unix)]
 use super::{
     pool::Slab,
     transfer::{Error, ReadAt, Source, Staged},
@@ -20,6 +25,7 @@ pub(super) const DIRECT_ALIGN: usize = 4096;
 
 /// A file read or written with `O_DIRECT` where the filesystem allows it; on
 /// macOS, read with `F_NOCACHE`
+#[cfg(unix)]
 pub(super) struct FileHandle {
     file: Arc<File>,
     #[cfg(target_os = "linux")]
@@ -31,6 +37,7 @@ pub(super) struct FileHandle {
     uncached: Option<File>,
 }
 
+#[cfg(unix)]
 impl FileHandle {
     /// `direct` as in [`Loader::load`]. Direct reads need `aligned_slabs` and a
     /// filesystem that supports them; reads go through the page cache otherwise.
@@ -291,6 +298,7 @@ fn refused(e: &std::io::Error) -> bool {
     )
 }
 
+#[cfg(unix)]
 impl Source for FileHandle {
     fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
         let head = self.read(&mut slab, file.start, (file.end - file.start) as usize)?;
@@ -311,6 +319,7 @@ impl Source for FileHandle {
     }
 }
 
+#[cfg(unix)]
 impl ReadAt for FileHandle {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
         self.file.read_exact_at(dst, offset)
@@ -355,7 +364,39 @@ pub(super) fn reopen_direct(file: &File) -> Option<File> {
     .map(|direct| direct.file);
     #[cfg(target_os = "macos")]
     return uncached(file);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        // the path behind the handle, as the next open of it will see it
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        let mut buf = [0u16; 4096];
+        // SAFETY: `file` holds an open handle for the call's duration; `buf`
+        // is writable for `buf.len()` wide characters
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0, // FILE_NAME_OPENED
+            )
+        };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..n as usize]);
+        // volume and device namespace prefixes a plain path can't carry
+        let path = path.strip_prefix(r"\\?\UNC\").map_or_else(
+            || path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+            |share| format!(r"\\{share}"),
+        );
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = file;
         None

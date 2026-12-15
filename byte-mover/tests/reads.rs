@@ -1,15 +1,38 @@
-#![cfg(unix)]
+
 
 use std::{
     fs::File,
     io::ErrorKind,
-    os::fd::AsRawFd,
+
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use byte_mover::{Mover, Read};
+
+/// The handle a [`Read`] names for `file`, on this platform
+#[cfg(unix)]
+fn handle(file: &File) -> byte_mover::Handle {
+    use std::os::fd::AsRawFd;
+    file.as_raw_fd()
+}
+
+/// The handle a [`Read`] names for `file`, on this platform
+#[cfg(windows)]
+fn handle(file: &File) -> byte_mover::Handle {
+    use std::os::windows::io::AsRawHandle;
+    file.as_raw_handle()
+}
+
+/// `Handle` crosses thread boundaries in this test as a plain integer: a
+/// Windows `RawHandle` is a bare `*mut c_void`, which is not `Send`
+#[cfg(unix)]
+type Sendable = i32;
+
+/// [`Sendable`] on Windows
+#[cfg(windows)]
+type Sendable = isize;
 
 /// `len` pseudo-random bytes in a new file, removed when dropped
 struct Fixture {
@@ -74,7 +97,7 @@ fn ranges_land_in_their_destinations() {
         for (id, (&(offset, len), buffer)) in ranges.iter().zip(&mut buffers).enumerate() {
             let read = Read {
                 id: id as u64,
-                fd: fixture.file.as_raw_fd(),
+                fd: handle(&fixture.file),
                 offset: offset as u64,
                 dst: buffer.as_mut_ptr(),
                 len,
@@ -107,7 +130,7 @@ fn a_read_past_the_end_fails_alone() {
         for (id, offset, buffer) in [(1, 0, &mut whole), (2, 8_000, &mut past)] {
             let read = Read {
                 id,
-                fd: fixture.file.as_raw_fd(),
+                fd: handle(&fixture.file),
                 offset,
                 dst: buffer.as_mut_ptr(),
                 len: buffer.len(),
@@ -133,7 +156,7 @@ fn dropping_waits_for_the_reads() {
         let mut buffer = vec![0u8; fixture.data.len()];
         let read = Read {
             id: 0,
-            fd: fixture.file.as_raw_fd(),
+            fd: handle(&fixture.file),
             offset: 0,
             dst: buffer.as_mut_ptr(),
             len: buffer.len(),
@@ -154,7 +177,7 @@ fn threads_queue_while_another_reaps() {
     for (name, mover) in movers() {
         let mut buffer = vec![0u8; fixture.data.len()];
         let base = buffer.as_mut_ptr() as usize;
-        let fd = fixture.file.as_raw_fd();
+        let fd = handle(&fixture.file) as Sendable;
         let reaped = std::thread::scope(|scope| {
             for thread in 0..THREADS {
                 let mover = &mover;
@@ -163,7 +186,7 @@ fn threads_queue_while_another_reaps() {
                         let at = (thread * READS + i) * LEN;
                         let read = Read {
                             id: (at / LEN) as u64,
-                            fd,
+                            fd: fd as byte_mover::Handle,
                             offset: at as u64,
                             dst: (base + at) as *mut u8,
                             len: LEN,
@@ -223,7 +246,7 @@ fn a_wait_ends_on_reads_a_wake_or_its_timeout() {
         for (id, buffer) in buffers.iter_mut().enumerate() {
             let read = Read {
                 id: id as u64,
-                fd: fixture.file.as_raw_fd(),
+                fd: handle(&fixture.file),
                 offset: (id * 1000) as u64,
                 dst: buffer.as_mut_ptr(),
                 len: buffer.len(),
@@ -273,7 +296,7 @@ fn reads_into_registered_memory() {
     for (id, offset, dst, len) in reads {
         let read = Read {
             id,
-            fd: fixture.file.as_raw_fd(),
+            fd: handle(&fixture.file),
             offset,
             dst,
             len,

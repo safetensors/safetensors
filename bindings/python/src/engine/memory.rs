@@ -16,6 +16,8 @@
 //!   one to the other.
 //!
 //! The memory's [`Scatter`] makes the copies: host memory, or a device's.
+// on Windows only part of the engine is built; the rest waits for its loader
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::{
     num::NonZeroUsize,

@@ -6,15 +6,24 @@
 //! caches and devices are the caller's.
 //!
 //! ```no_run
-//! use byte_mover::{Mover, Read};
-//! use std::os::fd::AsRawFd;
+//! use byte_mover::{Handle, Mover, Read};
 //!
 //! let file = std::fs::File::open("model.safetensors")?;
 //! let mut record = vec![0u8; 4096];
 //! let mover = Mover::threads(8)?;
+//! #[cfg(unix)]
+//! let fd: Handle = {
+//!     use std::os::fd::AsRawFd;
+//!     file.as_raw_fd()
+//! };
+//! #[cfg(windows)]
+//! let fd: Handle = {
+//!     use std::os::windows::io::AsRawHandle;
+//!     file.as_raw_handle()
+//! };
 //! let read = Read {
 //!     id: 7,
-//!     fd: file.as_raw_fd(),
+//!     fd,
 //!     offset: 1 << 20,
 //!     dst: record.as_mut_ptr(),
 //!     len: record.len(),
@@ -27,10 +36,9 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! For direct I/O (`O_DIRECT`, or `F_NOCACHE` on macOS) the caller opens the
-//! file that way and keeps offsets, lengths and destinations multiples of
-//! [`DIRECT_ALIGN`].
-#![cfg(unix)]
+//! For direct I/O (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING` on Windows, or
+//! `F_NOCACHE` on macOS) the caller opens the file that way and keeps offsets,
+//! lengths and destinations multiples of [`DIRECT_ALIGN`].
 
 mod pool;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -38,7 +46,6 @@ mod ring;
 
 use std::{
     io,
-    os::fd::RawFd,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
@@ -50,12 +57,21 @@ use std::{
 /// on the filesystems and disks in common use
 pub const DIRECT_ALIGN: usize = 4096;
 
+/// An open file the [`Read`]s of a [`Mover`] name: a descriptor on unix, a
+/// handle on Windows
+#[cfg(unix)]
+pub type Handle = std::os::fd::RawFd;
+/// An open file the [`Read`]s of a [`Mover`] name: a descriptor on unix, a
+/// handle on Windows
+#[cfg(windows)]
+pub type Handle = std::os::windows::io::RawHandle;
+
 /// A read of `len` bytes of `fd` at `offset`, to `dst`
 #[derive(Debug, Clone, Copy)]
 pub struct Read {
     /// Handed back by the [`Done`] of this read
     pub id: u64,
-    pub fd: RawFd,
+    pub fd: Handle,
     pub offset: u64,
     pub dst: *mut u8,
     pub len: usize,
@@ -193,7 +209,9 @@ impl Drop for Mover {
     }
 }
 
-/// `pread`s until `read` is whole.
+/// Reads until `read` is whole: `pread` on unix, `ReadFile` at an explicit
+/// offset on Windows.
+#[cfg(unix)]
 fn pread_all(read: &Read) -> io::Result<()> {
     let mut got = 0;
     while got < read.len {
@@ -211,6 +229,50 @@ fn pread_all(read: &Read) -> io::Result<()> {
                     return Err(err);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Reads until `read` is whole, at an explicit offset: a non-overlapped
+/// `ReadFile`, the `OVERLAPPED` only carrying the offset.
+#[cfg(windows)]
+fn pread_all(read: &Read) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut got = 0;
+    while got < read.len {
+        let offset = read.offset + got as u64;
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.Anonymous.Anonymous.Offset = offset as u32;
+        ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let mut done = 0u32;
+        // SAFETY: `Mover::submit` requires the destination valid for
+        // `read.len` bytes and the handle open; the OVERLAPPED only carries
+        // the offset, the read being synchronous
+        let ok = unsafe {
+            ReadFile(
+                read.fd as *mut std::ffi::c_void,
+                read.dst.add(got),
+                (read.len - got) as u32,
+                &mut done,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            // ERROR_HANDLE_EOF
+            if err.raw_os_error() == Some(38) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        } else if done == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        } else {
+            got += done as usize;
         }
     }
     Ok(())

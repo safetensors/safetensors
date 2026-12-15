@@ -3,6 +3,16 @@ use std::fs::File;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+#[cfg(windows)]
+use super::Span;
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
 pub struct TensorIter<D>(PhantomData<D>);
 
 impl<D> Iterator for TensorIter<D> {
@@ -25,12 +35,6 @@ impl LoaderError {
     pub fn is_failure(&self) -> bool {
         false
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub start: usize,
-    pub end: usize,
 }
 
 pub fn available() -> bool {
