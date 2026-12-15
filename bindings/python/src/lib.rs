@@ -6,6 +6,7 @@ mod dlpack;
 mod metal;
 
 mod engine;
+mod reader;
 
 use core::slice;
 use memmap2::{Mmap, MmapOptions};
@@ -3543,6 +3544,7 @@ fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySafeSlice>()?;
     m.add_class::<safe_open>()?;
     m.add_class::<_safe_open_handle>()?;
+    m.add_class::<reader::Reader>()?;
     m.add("SafetensorError", m.py().get_type::<SafetensorError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

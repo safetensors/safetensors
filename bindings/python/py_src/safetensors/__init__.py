@@ -2,6 +2,7 @@
 from ._safetensors_rust import (  # noqa: F401
     PrefetchLoader,
     PySafeSlice,
+    Reader,
     SafetensorError,
     TensorMeta,
     TensorSpec,

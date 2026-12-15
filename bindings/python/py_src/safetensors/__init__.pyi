@@ -5,7 +5,7 @@
 #   - `__version__: str`
 #   - type annotations on `TensorSpec` / `serialize` / `serialize_file`
 #   - the `prefetch` method on `safe_open` and the `PrefetchLoader` class
-#   - the `PrefetchPlan` alias and the `TensorMeta` / `PySafeSlice` classes
+#   - the `PrefetchPlan` alias and the `TensorMeta` / `PySafeSlice` / `Reader` classes
 #
 # TODO: once we upgrade pyo3 to >= 0.28, replace `stub.py` with a dedicated
 # `tools/stub-gen` binary using `pyo3-introspection`,
@@ -187,6 +187,54 @@ class PrefetchLoader:
     def __enter__(self) -> "PrefetchLoader":
         pass
     def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
+        pass
+
+class Reader:
+    """
+    Reads byte ranges of files into memory the caller owns, in parallel and without the GIL.
+
+    Each job is a `(path, offset, nbytes, dest)` tuple, or a `NamedTuple` with those fields:
+    `nbytes` bytes at byte `offset` of the file at `path` are copied to the address `dest`, such
+    as a tensor's `data_ptr()`. Files are opened on first use and kept open.
+
+    Reads bypass the OS page cache where the platform allows it (`O_DIRECT` on Linux,
+    `FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS), falling back to cached reads
+    where the filesystem refuses them.
+
+    Args:
+        threads (`int`, *optional*, defaults to `8`):
+            Worker threads, besides the calling thread which reads too.
+        direct (`bool`, *optional*, defaults to `True`):
+            Whether to bypass the page cache.
+    """
+
+    def __init__(self, threads: int = 8, direct: bool = True) -> None:
+        pass
+    def read_into(self, jobs: Sequence[Tuple[Union[str, "os.PathLike[str]"], int, int, int]]) -> None:
+        """
+        Copies each job's bytes to its destination and returns once all landed. The GIL is
+        released while reading, and several threads may call this at once. Each destination must
+        be writable, must not overlap another, and must stay alive until the call returns.
+
+        Raises `OSError` when a file cannot be opened or read, or ends before a range does;
+        destinations may then hold partial data.
+        """
+        pass
+    @property
+    def read_bytes(self) -> int:
+        """Bytes read by the calls that succeeded."""
+        pass
+    @property
+    def read_calls(self) -> int:
+        """Calls of `read_into` that succeeded."""
+        pass
+    @property
+    def threads(self) -> int:
+        """Worker threads, besides the calling thread."""
+        pass
+    @property
+    def direct(self) -> bool:
+        """Whether reads bypass the page cache where the filesystem allows it."""
         pass
 
 class safe_open:
