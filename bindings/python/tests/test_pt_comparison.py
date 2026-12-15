@@ -194,6 +194,24 @@ class TorchTestCase(unittest.TestCase):
         reloaded = load(open(local, "rb").read())
         self.assertTrue(torch.equal(data["test"], reloaded["test"]))
 
+    def test_contiguous_tensor_with_size_one_stride(self):
+        # A size-one (or size-zero) dimension can keep any stride and still count as
+        # contiguous, so `.contiguous()` leaves these as they are (#1075).
+        one = torch.arange(4, dtype=torch.float32)[1::4]
+        empty = torch.empty_strided((0,), (4,), dtype=torch.float32)
+        matrix = torch.arange(12, dtype=torch.int64).reshape(3, 4)[1:2, 2:3]
+        for tensor in (one, empty, matrix):
+            self.assertTrue(tensor.is_contiguous())
+        self.assertEqual(one.stride(), (4,))
+        self.assertEqual(empty.stride(), (4,))
+
+        data = {"one": one, "empty": empty, "matrix": matrix}
+        self.assertSavedAsSave(data)
+        reloaded = load(save(data))
+        self.assertTrue(torch.equal(reloaded["one"], torch.tensor([1.0])))
+        self.assertEqual(reloaded["empty"].shape, (0,))
+        self.assertTrue(torch.equal(reloaded["matrix"], torch.tensor([[6]])))
+
     def test_multiple_zero_sized(self):
         data = {
             "test": torch.zeros((2, 0), dtype=torch.float),
