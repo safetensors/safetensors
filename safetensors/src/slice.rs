@@ -1,5 +1,5 @@
 //! Module handling lazy loading via iterating on slices on the original buffer.
-use crate::lib::Vec;
+use crate::lib::{IntoIter, Vec};
 use crate::tensor::{Dtype, TensorView};
 use core::fmt::Display;
 use core::num::NonZeroUsize;
@@ -315,10 +315,10 @@ where
 
 /// Iterator used to return the bits of the overall tensor buffer
 /// when client asks for a slice of the original tensor.
-#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[cfg_attr(test, derive(Debug))]
 pub struct SliceIterator<'data> {
     view: &'data TensorView<'data>,
-    indices: Vec<(usize, usize)>,
+    indices: IntoIter<(usize, usize)>,
     newshape: Vec<usize>,
 }
 
@@ -328,18 +328,20 @@ impl<'data> SliceIterator<'data> {
         slices: &[TensorIndexer],
     ) -> Result<Self, InvalidSlice> {
         let (indices, newshape) = slice_byte_ranges(view.dtype(), view.shape(), slices)?;
-        // Reversing so we can pop faster while iterating on the slice
-        let indices = indices.into_iter().rev().collect();
         Ok(Self {
             view,
-            indices,
+            indices: indices.into_iter(),
             newshape,
         })
     }
 
     /// Gives back the amount of bytes still being in the iterator
     pub fn remaining_byte_len(&self) -> usize {
-        self.indices.iter().map(|(start, stop)| stop - start).sum()
+        self.indices
+            .as_slice()
+            .iter()
+            .map(|(start, stop)| stop - start)
+            .sum()
     }
 
     /// Gives back the amount of bytes still being in the iterator
@@ -744,7 +746,7 @@ impl<'data> Iterator for SliceIterator<'data> {
         // TODO We might want to move the logic from `new`
         // here actually to remove the need to get all the indices
         // upfront.
-        let (start, stop) = self.indices.pop()?;
+        let (start, stop) = self.indices.next()?;
         Some(&self.view.data()[start..stop])
     }
 }
@@ -1236,7 +1238,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(iterator, Err(InvalidSlice::MisalignedSlice));
+        assert_eq!(iterator.unwrap_err(), InvalidSlice::MisalignedSlice);
     }
 
     #[test]
@@ -1383,8 +1385,11 @@ mod tests {
             ],
         )
         .unwrap();
+        assert_eq!(iterator.remaining_byte_len(), 16);
         assert_eq!(iterator.next(), Some(&data[4..12]));
+        assert_eq!(iterator.remaining_byte_len(), 8);
         assert_eq!(iterator.next(), Some(&data[16..24]));
+        assert_eq!(iterator.remaining_byte_len(), 0);
         assert_eq!(iterator.next(), None);
     }
 
@@ -1473,12 +1478,13 @@ mod tests {
                         NonZeroUsize::MIN
                     ),
                 ],
-            ),
-            Err(InvalidSlice::SliceOutOfRange {
+            )
+            .unwrap_err(),
+            InvalidSlice::SliceOutOfRange {
                 asked: 3,
                 dim_index: 1,
                 dim_size: 3,
-            })
+            }
         );
         assert_eq!(
             SliceIterator::new(
@@ -1491,12 +1497,13 @@ mod tests {
                         NonZeroUsize::MIN
                     ),
                 ],
-            ),
-            Err(InvalidSlice::SliceOutOfRange {
+            )
+            .unwrap_err(),
+            InvalidSlice::SliceOutOfRange {
                 asked: 4,
                 dim_index: 1,
                 dim_size: 3,
-            })
+            }
         );
         assert_eq!(
             SliceIterator::new(
@@ -1506,8 +1513,9 @@ mod tests {
                     TensorIndexer::Select(1),
                     TensorIndexer::Select(1),
                 ],
-            ),
-            Err(InvalidSlice::TooManySlices)
+            )
+            .unwrap_err(),
+            InvalidSlice::TooManySlices
         );
     }
 }
