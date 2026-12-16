@@ -58,11 +58,51 @@ static TORCH_MPS_DLPACK: OnceLock<bool> = OnceLock::new();
 /// (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
 /// little-endian order, as many bytes as `dtype` and `shape` take. The spec
 /// holds the buffer, which keeps the memory alive until the spec is dropped.
+///
+/// `TensorSpec.cuda` describes a tensor on a CUDA device: only
+/// `serialize_file`, on Linux, reads such a spec.
 #[pyclass(frozen)]
 struct TensorSpec {
     dtype: Dtype,
     shape: Vec<usize>,
-    data: PyUntypedBuffer,
+    data: Data,
+}
+
+/// Where a spec's bytes are
+enum Data {
+    Host(PyUntypedBuffer),
+    /// `len` bytes at `ptr` on a CUDA device, which `_owner` keeps alive
+    Cuda {
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        ptr: u64,
+        len: usize,
+        device: i32,
+        _owner: Py<PyAny>,
+    },
+}
+
+/// The header's dtype and shape for a framework's, and the bytes they take
+fn spec_layout(dtype: &str, mut shape: Vec<usize>) -> PyResult<(Dtype, Vec<usize>, usize)> {
+    let dtype = parse_dtype_str(dtype)?;
+    // F4 packs two elements per byte; the safetensors header records the
+    // logical element count, so double the last dim.
+    if dtype == Dtype::F4 && !shape.is_empty() {
+        let n = shape.len();
+        shape[n - 1] = shape[n - 1].checked_mul(2).ok_or_else(|| {
+            SafetensorError::new_err(format!(
+                "F4 last-dim {} doubled to logical shape overflows usize",
+                shape[n - 1]
+            ))
+        })?;
+    }
+    let len = shape
+        .iter()
+        .try_fold(dtype.bitsize(), |bits, dim| bits.checked_mul(*dim))
+        .ok_or_else(|| {
+            SafetensorError::new_err(format!("{dtype} of shape {shape:?} overflows usize"))
+        })?
+        .div_ceil(8);
+    Ok((dtype, shape, len))
 }
 
 #[pymethods]
@@ -70,34 +110,50 @@ impl TensorSpec {
     #[new]
     #[pyo3(signature = (*, dtype, shape, data))]
     fn new(dtype: &str, shape: Vec<usize>, data: &PyBound<'_, PyAny>) -> PyResult<Self> {
-        let dtype = parse_dtype_str(dtype)?;
-        let mut shape = shape;
-        // F4 packs two elements per byte; the safetensors header records the
-        // logical element count, so double the last dim.
-        if dtype == Dtype::F4 && !shape.is_empty() {
-            let n = shape.len();
-            shape[n - 1] = shape[n - 1].checked_mul(2).ok_or_else(|| {
-                SafetensorError::new_err(format!(
-                    "F4 last-dim {} doubled to logical shape overflows usize",
-                    shape[n - 1]
-                ))
-            })?;
-        }
+        let (dtype, shape, len) = spec_layout(dtype, shape)?;
         let data = PyUntypedBuffer::get(data)?;
         if !data.is_c_contiguous() {
             return Err(SafetensorError::new_err("data is not C-contiguous"));
         }
-        let expected = shape
-            .iter()
-            .try_fold(dtype.bitsize(), |bits, dim| bits.checked_mul(*dim))
-            .map(|bits| bits.div_ceil(8));
-        if expected != Some(data.len_bytes()) {
+        if data.len_bytes() != len {
             return Err(SafetensorError::new_err(format!(
                 "data is {} bytes, which {dtype} of shape {shape:?} is not",
                 data.len_bytes()
             )));
         }
-        Ok(Self { dtype, shape, data })
+        Ok(Self {
+            dtype,
+            shape,
+            data: Data::Host(data),
+        })
+    }
+
+    /// Describes a tensor on CUDA device `device`: `data_ptr` is the device
+    /// address of its bytes, as many as `dtype` and `shape` take, and the spec
+    /// holds `owner` to keep them alive.
+    ///
+    /// SAFETY: `data_ptr` is a raw device address. The caller must ensure it
+    /// is valid for as long as `owner` is alive.
+    #[staticmethod]
+    #[pyo3(signature = (*, dtype, shape, owner, data_ptr, device))]
+    fn cuda(
+        dtype: &str,
+        shape: Vec<usize>,
+        owner: Py<PyAny>,
+        data_ptr: u64,
+        device: i32,
+    ) -> PyResult<Self> {
+        let (dtype, shape, len) = spec_layout(dtype, shape)?;
+        Ok(Self {
+            dtype,
+            shape,
+            data: Data::Cuda {
+                ptr: data_ptr,
+                len,
+                device,
+                _owner: owner,
+            },
+        })
     }
 
     /// The tensor's dtype as its safetensors format code (e.g. `"F32"`, `"BF16"`,
@@ -119,16 +175,43 @@ impl TensorSpec {
     /// The length of the tensor's buffer in bytes.
     #[getter]
     fn data_len(&self) -> usize {
-        self.data.len_bytes()
+        match &self.data {
+            Data::Host(buffer) => buffer.len_bytes(),
+            Data::Cuda { len, .. } => *len,
+        }
+    }
+
+    /// The index of the CUDA device the tensor is on, `None` for host memory.
+    #[getter]
+    fn device(&self) -> Option<i32> {
+        match self.data {
+            Data::Host(_) => None,
+            Data::Cuda { device, .. } => Some(device),
+        }
     }
 
     fn __repr__(&self) -> String {
+        let device = match self.device() {
+            Some(d) => format!(", device={d}"),
+            None => String::new(),
+        };
         format!(
-            "TensorSpec(dtype='{}', shape={:?}, data_len={})",
+            "TensorSpec(dtype='{}', shape={:?}, data_len={}{device})",
             self.dtype(),
             self.shape,
             self.data_len()
         )
+    }
+}
+
+/// Fails on a spec in device memory, which only `serialize_file` on Linux reads.
+fn host_specs(tensor_dict: &HashMap<String, Py<TensorSpec>>) -> PyResult<()> {
+    match tensor_dict.iter().find(|(_, v)| v.get().device().is_some()) {
+        Some((name, _)) => Err(SafetensorError::new_err(format!(
+            "Error while serializing: {name} is in device memory, which only \
+             serialize_file on Linux reads"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -142,17 +225,19 @@ impl View for &TensorSpec {
     }
 
     fn data(&self) -> Cow<'_, [u8]> {
-        let len = self.data.len_bytes();
+        let Data::Host(buffer) = &self.data else {
+            panic!("device memory read as host memory")
+        };
+        let len = buffer.len_bytes();
         if len == 0 {
             return Cow::Borrowed(&[]);
         }
-        // SAFETY: the buffer `self` holds keeps `len` contiguous bytes alive at
-        // this address
-        Cow::Borrowed(unsafe { slice::from_raw_parts(self.data.buf_ptr() as *const u8, len) })
+        // SAFETY: `buffer` keeps `len` contiguous bytes alive at this address
+        Cow::Borrowed(unsafe { slice::from_raw_parts(buffer.buf_ptr() as *const u8, len) })
     }
 
     fn data_len(&self) -> usize {
-        self.data.len_bytes()
+        TensorSpec::data_len(self)
     }
 }
 
@@ -208,6 +293,7 @@ fn serialize<'b>(
     tensor_dict: HashMap<String, Py<TensorSpec>>,
     metadata: Option<HashMap<String, String>>,
 ) -> PyResult<PyBound<'b, PyBytes>> {
+    host_specs(&tensor_dict)?;
     let layout = py
         .detach(|| {
             safetensors::tensor::file_layout(
@@ -236,7 +322,49 @@ fn serialize<'b>(
     })
 }
 
+/// Threads that write a file in `serialize_file`
+#[cfg(target_os = "linux")]
+const SAVE_THREADS: usize = 16;
+
+/// Writes the file `serialize_to_file` writes, its header and tensor offsets
+/// from `file_layout`, the tensors' bytes from their buffers.
+#[cfg(target_os = "linux")]
+fn write_tensors(
+    tensor_dict: &HashMap<String, Py<TensorSpec>>,
+    metadata: Option<HashMap<String, String>>,
+    filename: &std::path::Path,
+) -> Result<safetensors::tensor::FileLayout, String> {
+    let layout = safetensors::tensor::file_layout(
+        tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
+        metadata,
+    )
+    .map_err(|e| e.to_string())?;
+    let tensors: Vec<_> = layout
+        .tensors
+        .iter()
+        .map(|(name, range)| match &tensor_dict[name].get().data {
+            Data::Host(buffer) => (
+                range.clone(),
+                buffer.buf_ptr() as u64,
+                engine::Location::Host,
+            ),
+            Data::Cuda { ptr, device, .. } => {
+                (range.clone(), *ptr, engine::Location::Cuda(*device))
+            }
+        })
+        .collect();
+    let size = layout.header.len() + layout.data_len;
+    // SAFETY: each spec holds a buffer of `data_len` bytes, the length of its
+    // range, or vouches for as many at its device address (see `TensorSpec::cuda`)
+    unsafe { engine::save(filename, &layout.header, &tensors, size, SAVE_THREADS) }
+        .map_err(|e| e.to_string())?;
+    Ok(layout)
+}
+
 /// Serializes raw data into file.
+///
+/// On Linux, a tensor on a CUDA device (`TensorSpec.cuda`) is read from the
+/// device: work that writes it must be complete before the call.
 ///
 /// Args:
 ///     tensor_dict (`Dict[str, TensorSpec]`):
@@ -248,8 +376,8 @@ fn serialize<'b>(
 ///         The optional purely text annotations
 ///
 /// Returns:
-///     (`NoneType`):
-///         On success return None
+///     (`FileLayout`):
+///         Where the file holds each tensor
 #[pyfunction]
 #[pyo3(signature = (tensor_dict, filename, metadata=None))]
 fn serialize_file(
@@ -257,17 +385,44 @@ fn serialize_file(
     tensor_dict: HashMap<String, Py<TensorSpec>>,
     filename: PathBuf,
     metadata: Option<HashMap<String, String>>,
-) -> PyResult<()> {
-    py.detach(|| {
-        safetensors::tensor::serialize_to_file(
+) -> PyResult<FileLayout> {
+    #[cfg(not(target_os = "linux"))]
+    host_specs(&tensor_dict)?;
+    let layout = py.detach(|| {
+        #[cfg(target_os = "linux")]
+        let written = write_tensors(&tensor_dict, metadata, &filename);
+        #[cfg(not(target_os = "linux"))]
+        let written = safetensors::tensor::serialize_to_file(
             tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
             metadata,
             filename.as_path(),
         )
-        .map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
+        .map_err(|e| e.to_string());
+        written.map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
     })?;
+    let tensors = PyDict::new(py);
+    for (name, range) in layout.tensors {
+        let spec = tensor_dict[&name].get();
+        let meta = TensorMeta {
+            dtype: spec.dtype.to_string(),
+            shape: spec.shape.clone(),
+            data_offsets: (range.start, range.end),
+        };
+        tensors.set_item(name, meta)?;
+    }
+    Ok(FileLayout {
+        data_offset: layout.header.len(),
+        tensors: tensors.unbind(),
+    })
+}
 
-    Ok(())
+/// Where a file written by `serialize_file` holds its tensors.
+#[pyclass(frozen, get_all)]
+pub struct FileLayout {
+    /// Where the data section starts in the file
+    data_offset: usize,
+    /// Each tensor's header entry by name, in file order
+    tensors: Py<PyDict>,
 }
 
 /// Opens a safetensors lazily and returns tensors as asked
@@ -694,6 +849,10 @@ pub struct PrefetchLoader {
 
 /// Reader threads of the loader `get_tensors` loads to a CUDA device with
 const GET_TENSORS_THREADS: usize = 16;
+
+/// Reader threads of `get_tensors` on the CPU with the `pread` backend
+#[cfg(all(target_os = "linux", target_endian = "little"))]
+const CPU_READ_THREADS: usize = 16;
 
 /// Bytes of the plan torch allocates ahead of the read schedule
 const ALLOC_AHEAD: usize = 1 << 30;
@@ -2017,7 +2176,8 @@ impl Open {
     /// torch via DLPack (1x model memory, the MTLBuffer is the destination).
     /// The `mmap` backend uses the sequential loop, reading through the mmap.
     /// Pytorch on a CUDA device loads through [`Open::prefetch`] when a CUDA
-    /// runtime is loaded.
+    /// runtime is loaded. Pytorch on the CPU with the `pread` backend on Linux
+    /// reads the file in parallel, see [`Self::get_tensors_pread_cpu`].
     pub fn get_tensors(&self) -> PyResult<Py<PyDict>> {
         // The bulk parallel-pread path is gated on the `pread` backend so the
         // `backend` choice is honored: `mmap` falls through to the per-tensor
@@ -2034,6 +2194,15 @@ impl Open {
             && let Storage::Pread(file) = self.storage.as_ref()
         {
             return self.get_tensors_mps(file);
+        }
+
+        #[cfg(all(target_os = "linux", target_endian = "little"))]
+        if self.framework == Framework::Pytorch
+            && self.device == Device::Cpu
+            && let Storage::Pread(file) = self.storage.as_ref()
+            && let Some(tensors) = self.get_tensors_pread_cpu(file)?
+        {
+            return Ok(tensors);
         }
 
         if self.framework == Framework::Pytorch
@@ -2057,6 +2226,47 @@ impl Open {
                 dict.set_item(&name, tensor)?;
             }
             Ok(dict.into())
+        })
+    }
+
+    /// Allocates every tensor with torch, then reads the file into them in
+    /// parallel. `None` when a dtype needs the per-tensor path: `F4`, or one torch
+    /// lacks.
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    fn get_tensors_pread_cpu(&self, file: &Arc<File>) -> PyResult<Option<Py<PyDict>>> {
+        Python::attach(|py| {
+            let torch = get_module(py, &TORCH_MODULE)?;
+            let mut infos = Vec::new();
+            for name in self.metadata.offset_keys() {
+                let info = self.metadata.info(&name).ok_or_else(|| {
+                    SafetensorError::new_err(format!("File does not contain tensor {name}"))
+                })?;
+                match get_pydtype(torch, info.dtype, false) {
+                    Ok(dtype) if info.dtype != Dtype::F4 => infos.push((name, info, dtype)),
+                    _ => return Ok(None),
+                }
+            }
+            let dict = PyDict::new(py);
+            let mut tensors = Vec::with_capacity(infos.len());
+            for (name, info, dtype) in infos {
+                let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+                let shape = info.shape.clone();
+                let tensor = torch.call_method(intern!(py, "empty"), (shape,), Some(&kwargs))?;
+                let (start, end) = info.data_offsets;
+                let ptr: u64 = tensor.call_method0(intern!(py, "data_ptr"))?.extract()?;
+                tensors.push((start..end, ptr));
+                dict.set_item(name, tensor)?;
+            }
+            let file = file.clone();
+            // SAFETY: each address is a tensor just allocated with its range's
+            // bytes, which `dict` keeps alive and only this call accesses
+            let read = py.detach(|| unsafe {
+                crate::engine::read(file, self.offset, &tensors, CPU_READ_THREADS)
+            });
+            read.map_err(|e| {
+                SafetensorError::new_err(format!("Could not read tensors from file: {e}"))
+            })?;
+            Ok(Some(dict.into()))
         })
     }
 
@@ -2377,7 +2587,8 @@ impl safe_open {
     /// Equivalent to iterating `offset_keys()` and calling `get_tensor` on
     /// each; for `device="mps"` it instead bulk-allocates Shared MTLBuffers,
     /// parallel-`pread(2)`s into them, and hands them off via DLPack. On a CUDA
-    /// device with PyTorch, it loads through `prefetch`.
+    /// device with PyTorch, it loads through `prefetch`. On the CPU with PyTorch
+    /// and the `"pread"` backend, on Linux, it reads the file in parallel.
     ///
     /// Returns:
     ///     (`Dict[str, Tensor]`):
@@ -3525,6 +3736,7 @@ fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TensorStream>()?;
     m.add_class::<PrefetchLoader>()?;
     m.add_class::<TensorSpec>()?;
+    m.add_class::<FileLayout>()?;
     m.add_class::<TensorMeta>()?;
     m.add_class::<PySafeSlice>()?;
     m.add_class::<safe_open>()?;

@@ -5,7 +5,7 @@
 #   - `__version__: str`
 #   - type annotations on `TensorSpec` / `serialize` / `serialize_file`
 #   - the `prefetch` method on `safe_open` and the `PrefetchLoader` class
-#   - the `PrefetchPlan` alias and the `TensorMeta` / `PySafeSlice` classes
+#   - the `PrefetchPlan` alias and the `FileLayout` / `TensorMeta` / `PySafeSlice` classes
 #
 # TODO: once we upgrade pyo3 to >= 0.28, replace `stub.py` with a dedicated
 # `tools/stub-gen` binary using `pyo3-introspection`,
@@ -61,9 +61,12 @@ def serialize_file(
     tensor_dict: Dict[str, TensorSpec],
     filename: Union[str, "os.PathLike[str]"],
     metadata: Optional[Dict[str, str]] = None,
-) -> None:
+) -> FileLayout:
     """
     Serializes raw data into file.
+
+    On Linux, a tensor on a CUDA device (`TensorSpec.cuda`) is read from the
+    device: work that writes it must be complete before the call.
 
     Args:
         tensor_dict (`Dict[str, TensorSpec]`):
@@ -75,8 +78,8 @@ def serialize_file(
             The optional purely text annotations
 
     Returns:
-        (`NoneType`):
-            On success return None
+        (`FileLayout`):
+            Where the file holds each tensor
     """
     pass
 
@@ -99,6 +102,9 @@ class TensorSpec:
     (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
     little-endian order, as many bytes as `dtype` and `shape` take. The spec
     holds the buffer, which keeps the memory alive until the spec is dropped.
+
+    `TensorSpec.cuda` describes a tensor on a CUDA device: only
+    `serialize_file`, on Linux, reads such a spec.
     """
     def __init__(
         self,
@@ -109,10 +115,36 @@ class TensorSpec:
     ) -> None:
         pass
 
+    @staticmethod
+    def cuda(
+        *,
+        dtype: str,
+        shape: Sequence[int],
+        owner: Any,
+        data_ptr: int,
+        device: int,
+    ) -> "TensorSpec":
+        """
+        Describes a tensor on CUDA device `device`: `data_ptr` is the device
+        address of its bytes, as many as `dtype` and `shape` take, and the spec
+        holds `owner` to keep them alive.
+
+        SAFETY: `data_ptr` is a raw device address. The caller must ensure it
+        is valid for as long as `owner` is alive.
+        """
+        pass
+
     @property
     def data_len(self) -> int:
         """
         The length of the tensor's buffer in bytes.
+        """
+        pass
+
+    @property
+    def device(self) -> Optional[int]:
+        """
+        The index of the CUDA device the tensor is on, `None` for host memory.
         """
         pass
 
@@ -133,6 +165,14 @@ class TensorSpec:
         the last-dim-doubled version of whatever was passed to the constructor.
         """
         pass
+
+class FileLayout:
+    """Where a file written by `serialize_file` holds its tensors."""
+
+    data_offset: int
+    """Where the data section starts in the file"""
+    tensors: Dict[str, "TensorMeta"]
+    """Each tensor's header entry by name, in file order"""
 
 class TensorMeta:
     """A tensor's header entry, as written in the file. No data is read to build it."""
@@ -343,7 +383,9 @@ class safe_open:
         fast path. On Apple-silicon MPS with PyTorch and the `"pread"` backend,
         it bulk-allocates shared `MTLBuffer`s, fills them with parallel
         `pread(2)`, and hands them to torch via DLPack with no extra copy. On a
-        CUDA device with PyTorch, it loads through `prefetch`.
+        CUDA device with PyTorch, it loads through `prefetch`. On the CPU with
+        PyTorch and the `"pread"` backend, on Linux, it reads the file in
+        parallel.
 
         Returns:
             (`Dict[str, Tensor]`):

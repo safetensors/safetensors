@@ -1,8 +1,8 @@
 [package]
 name = "safetensors"
 version = "0.9.0-dev.0"
-edition = "2024"
-rust-version = "1.86"
+edition.workspace = true
+rust-version.workspace = true
 homepage = "https://github.com/safetensors/safetensors"
 repository = "https://github.com/safetensors/safetensors"
 documentation = "https://docs.rs/safetensors/"

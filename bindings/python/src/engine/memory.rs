@@ -300,6 +300,38 @@ pub trait Scatter: Send + Sync {
     fn allocation_end(&self, _addr: u64) -> Option<u64> {
         None
     }
+
+    /// A fence for the work queued so far on `stream` of this memory: its
+    /// allocator may hand out bytes that work still uses. `None` when there
+    /// is nothing to wait for.
+    fn queued(&self, _stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        Ok(None)
+    }
+
+    /// Prepares the calling thread to scatter.
+    fn enter(&self) {}
+}
+
+impl<S: Scatter + ?Sized> Scatter for Box<S> {
+    fn scatter(
+        &self,
+        staged: Staged,
+        copies: &[StridedCopy],
+    ) -> Result<Option<Arc<dyn Fence>>, Error> {
+        (**self).scatter(staged, copies)
+    }
+
+    fn allocation_end(&self, addr: u64) -> Option<u64> {
+        (**self).allocation_end(addr)
+    }
+
+    fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        (**self).queued(stream)
+    }
+
+    fn enter(&self) {
+        (**self).enter()
+    }
 }
 
 /// How to copy out of the memory a [`Memory`]'s tensors are in (host, a
@@ -316,10 +348,10 @@ pub trait Gather: Send + Sync {
 }
 
 /// Host memory, copied by the worker
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub struct Host;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl Gather for Host {
     unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
         for c in copies {
@@ -329,6 +361,27 @@ impl Gather for Host {
             dst[c.dst..c.dst + c.width].copy_from_slice(src);
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Scatter for Host {
+    fn scatter(
+        &self,
+        staged: Staged,
+        copies: &[StridedCopy],
+    ) -> Result<Option<Arc<dyn Fence>>, Error> {
+        let src = staged.bytes();
+        for c in copies {
+            for row in 0..c.height {
+                let from = &src[c.src + row * c.src_pitch..][..c.width];
+                let to = (c.dst + row * c.dst_pitch) as *mut u8;
+                // SAFETY: `Memory::provide` requires the address writable for its
+                // span's bytes, which the row is within
+                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to, c.width) };
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -373,6 +426,10 @@ impl<S> Memory<S> {
             plan,
             space,
         }
+    }
+
+    pub fn space(&self) -> &S {
+        &self.space
     }
 
     /// How many spans the plan has
@@ -491,17 +548,24 @@ impl<S> Memory<S> {
     }
 }
 
-impl<S: Gather> Source for Memory<S> {
-    fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
-        let len = (file.end - file.start) as usize;
-        let spans = self.plan.spans_in(&file);
+impl<S: Gather> Memory<S> {
+    /// Copies the bytes of `file` its spans hold to `dst`, leaving the rest.
+    pub fn gather_into(&self, file: &Range<u64>, dst: &mut [u8]) -> Result<(), Error> {
+        let spans = self.plan.spans_in(file);
         self.wait_provided(spans.end)?;
         let copies: Vec<StridedCopy> = spans
-            .filter_map(|s| self.plan.copy_from(s, &file, self.dest(s).addr))
+            .filter_map(|s| self.plan.copy_from(s, file, self.dest(s).addr))
             .collect();
         // SAFETY: [`Memory::provide`] requires each address readable for its
         // span's bytes until the transfer returns, which each copy is within
-        unsafe { self.space.gather(&mut slab[..len], &copies)? };
+        unsafe { self.space.gather(dst, &copies) }
+    }
+}
+
+impl<S: Gather> Source for Memory<S> {
+    fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
+        let len = (file.end - file.start) as usize;
+        self.gather_into(&file, &mut slab[..len])?;
         Ok(Staged::new(slab, 0, file))
     }
 }
@@ -560,7 +624,7 @@ mod tests {
     use super::{LoadPlan, Memory, Scatter, Span};
     #[cfg(target_os = "linux")]
     use crate::engine::file::{
-        DirectFile,
+        FileHandle,
         tests::{evict, random_file},
     };
     use crate::engine::{
@@ -568,7 +632,7 @@ mod tests {
         pool::SLAB_SIZE,
     };
     use crate::engine::{
-        pool::{Slab, tests::heap_pool},
+        pool::{Slab, SlabPool},
         transfer::{Error, Fence, Plan, Source, Staged, work},
     };
     use safetensors::Dtype;
@@ -915,7 +979,7 @@ mod tests {
         let mut expected = slice_bytes(&data[offset..], &[64, 300], 2, &intervals);
         expected.extend_from_slice(&data[offset + tensor..]);
         for (direct, cold) in [(Some(true), true), (Some(false), false)] {
-            let source = DirectFile::new(file.clone(), direct, true);
+            let source = FileHandle::new(file.clone(), direct, true);
             if cold {
                 evict(&file);
             }
@@ -984,7 +1048,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0xAA; 29]);
         let memory = Memory::new(plan, Buffer { bytes, fail: false });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 7));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 7));
         let file = Bytes((0..60).collect());
         std::thread::scope(|s| {
             let worker = s.spawn(|| work(&transfer, &file, &memory, &pool));
@@ -1012,7 +1076,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0; 40]);
         let memory = Memory::new(plan, Buffer { bytes, fail: true });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 8));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 8));
         let file = Bytes(vec![1; 40]);
         // SAFETY: an offset in the buffer, which `memory` holds
         unsafe { memory.provide([0].into_iter(), None) };
@@ -1040,7 +1104,7 @@ mod tests {
         let memory = Memory::new(plan, super::Host);
         // SAFETY: each tensor outlives `memory`
         unsafe { memory.provide(tensors.iter().map(|t| t.as_ptr() as u64), None) };
-        let pool = heap_pool(1, 16);
+        let pool = SlabPool::host(1, 16);
         for window in [0..12, 0..3, 3..9, 5..6, 11..12] {
             let staged = memory
                 .fill(window.clone(), pool.acquire().unwrap())
