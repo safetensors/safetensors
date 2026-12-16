@@ -513,12 +513,13 @@ pub struct StridedCopy {
 /// The bytes of a tensor that a slice reads, and how to arrange them; see [`slice_layout`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceLayout {
-    /// The bytes to read, relative to the tensor's first byte
+    /// The range covering the slice, relative to the tensor's first byte
     pub read: Range<usize>,
     /// The result's shape
     pub shape: Vec<usize>,
     /// The copies that fill the result from [`Self::read`], each result byte exactly
-    /// once: a single one when the bytes read are the result, none when it is empty
+    /// once: a single one when the bytes read are the result, none when it is empty.
+    /// Both the starts and the ends of the source extents are in increasing order.
     pub copies: Vec<StridedCopy>,
 }
 
@@ -1064,9 +1065,11 @@ mod layout_tests {
             let elements: usize = layout.shape.iter().product();
             let src_end = |c: &StridedCopy| c.src + (c.height - 1) * c.src_pitch + c.width;
             let mut rows = Vec::new();
+            let (mut start, mut end) = (0, 0);
             for c in &layout.copies {
                 prop_assert!(c.width > 0 && c.height > 0);
-                prop_assert!(src_end(c) <= layout.read.len());
+                prop_assert!(start <= c.src && end <= src_end(c) && src_end(c) <= layout.read.len());
+                (start, end) = (c.src, src_end(c));
                 rows.extend((0..c.height).map(|r| {
                     let d = c.dst + r * c.dst_pitch;
                     d..d + c.width

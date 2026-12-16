@@ -11,7 +11,8 @@
 //!   its destination, or packed into it by the strided copies of a
 //!   [`SliceLayout`](safetensors::slice::SliceLayout).
 //! - chunks ([`LoadPlan::chunks`]): at most [`CHUNK_SIZE`](super::transfer::CHUNK_SIZE) of adjacent spans,
-//!   never across a gap. The I/O unit: one read, one slab, one copy per run of
+//!   skipping gaps between spans and gaps of at least one chunk between copy
+//!   extents inside a span. The I/O unit: one read, one slab, one copy per run of
 //!   spans whose destinations are adjacent. `span_chunks` and `chunk_spans` map
 //!   one to the other.
 //!
@@ -50,7 +51,7 @@ pub struct LoadPlan {
     /// per span, the `chunks` that carry its bytes; empty for a zero-size span
     span_chunks: Box<[Range<usize>]>,
     /// data section byte interval of each chunk: at most [`CHUNK_SIZE`](super::transfer::CHUNK_SIZE) of
-    /// adjacent spans, never across a gap
+    /// adjacent spans. One span can have several disjoint runs of chunks.
     chunks: Box<[Range<usize>]>,
     /// per chunk, the spans it carries bytes of
     chunk_spans: Box<[Range<usize>]>,
@@ -115,7 +116,14 @@ fn clip(copy: &StridedCopy, window: &Range<usize>) -> [Option<StridedCopy>; 3] {
     [head, rows, tail]
 }
 
+// slice_layout emits copies in order of both first and last source byte.
+// Copies of different columns in the same rows can have overlapping extents.
+fn source_end(copy: &StridedCopy) -> usize {
+    copy.src + (copy.height - 1) * copy.src_pitch + copy.width
+}
+
 impl LoadPlan {
+    /// Each packed span takes its copies in the order returned by `slice_layout`.
     pub fn new(
         spans: Vec<Span>,
         strided_copies: Vec<Option<Vec<StridedCopy>>>,
@@ -134,26 +142,41 @@ impl LoadPlan {
         let mut chunk_spans: Vec<Range<usize>> = Vec::new();
         let mut span_chunks = vec![0..0; spans.len()];
         for (i, span) in spans.iter().enumerate() {
-            let mut start = span.start;
             let mut first = chunks.len();
-            while start < span.end {
-                let n = chunks.len();
-                match chunks.last_mut() {
-                    // the previous span's last chunk ends here and has room left
-                    Some(chunk) if chunk.end == start && chunk.len() < chunk_size => {
-                        chunk.end = (chunk.start + chunk_size).min(span.end);
-                        chunk_spans.last_mut().unwrap().end = i + 1;
-                        first = first.min(n - 1);
-                        start = chunk.end;
+            let mut append = |mut start: usize, end: usize| {
+                while start < end {
+                    let n = chunks.len();
+                    match chunks.last_mut() {
+                        // the previous span's last chunk ends here and has room left
+                        Some(chunk) if chunk.end == start && chunk.len() < chunk_size => {
+                            chunk.end = (chunk.start + chunk_size).min(end);
+                            chunk_spans.last_mut().unwrap().end = i + 1;
+                            first = first.min(n - 1);
+                            start = chunk.end;
+                        }
+                        _ => {
+                            let end = (start + chunk_size).min(end);
+                            chunks.push(start..end);
+                            chunk_spans.push(i..i + 1);
+                            start = end;
+                        }
                     }
-                    _ => {
-                        let end = (start + chunk_size).min(span.end);
-                        chunks.push(start..end);
-                        chunk_spans.push(i..i + 1);
-                        start = end;
+                }
+            };
+
+            // Skipping a gap of at least one chunk saves the read without
+            // increasing the number of chunks, even if both sides end up short.
+            let mut start = span.start;
+            if let Some(copies) = &strided_copies[i] {
+                for pair in copies.windows(2) {
+                    let end = source_end(&pair[0]);
+                    if pair[1].src.saturating_sub(end) >= chunk_size {
+                        append(start, span.start + end);
+                        start = span.start + pair[1].src;
                     }
                 }
             }
+            append(start, span.end);
             span_chunks[i] = first..chunks.len();
         }
 
@@ -249,7 +272,13 @@ impl LoadPlan {
                     copy(plain(run))?;
                 }
                 let window = start - span.start..end - span.start;
-                for piece in strided.iter().flat_map(|g| clip(g, &window)).flatten() {
+                let first = strided.partition_point(|g| source_end(g) <= window.start);
+                let past = strided.partition_point(|g| g.src < window.end);
+                for piece in strided[first..past]
+                    .iter()
+                    .flat_map(|g| clip(g, &window))
+                    .flatten()
+                {
                     copy(StridedCopy {
                         src: start - chunk.start + piece.src,
                         dst: dst(s) as usize + piece.dst,
@@ -794,28 +823,35 @@ mod tests {
 
     #[test]
     fn test_strided_rows_cut_by_chunk_edges() {
-        // columns 2..5 of a 4 x 10 tensor between two plain spans, adjacent in the
-        // file and on the device: 7-byte chunks cut its rows, and the plain spans
-        // don't join it
-        let g = vec![StridedCopy {
+        // Two runs of four rows separated by seven bytes, between plain spans.
+        // Keep the gaps inside each strided copy even when a chunk cuts a row.
+        let rows = StridedCopy {
             src: 0,
             dst: 0,
             width: 3,
             height: 4,
             src_pitch: 10,
             dst_pitch: 3,
-        }];
-        let spans = vec![sp(0, 7), sp(7, 40), sp(40, 45)];
-        let plan = LoadPlan::new(
-            spans,
-            vec![None, Some(g), None],
-            0,
-            NonZeroUsize::new(7).unwrap(),
-        );
-        let file: Vec<u8> = (0..45).collect();
-        let rows = (0..4).flat_map(|r| 7 + r * 10..10 + r * 10);
-        let expected: Vec<u8> = (0..7).chain(rows).chain(40..45).collect();
-        assert_eq!(land(&plan, &file, &[0, 7, 19], 24), expected);
+        };
+        let next = StridedCopy {
+            src: 40,
+            dst: 12,
+            ..rows
+        };
+        let file: Vec<u8> = (0..85).collect();
+        let kept = (0..8).flat_map(|r| 7 + r * 10..10 + r * 10);
+        let expected: Vec<u8> = (0..7).chain(kept).chain(80..85).collect();
+        for (size, read) in [(6, 78), (7, 78), (8, 85)] {
+            let plan = LoadPlan::new(
+                vec![sp(0, 7), sp(7, 80), sp(80, 85)],
+                vec![None, Some(vec![rows, next]), None],
+                0,
+                NonZeroUsize::new(size).unwrap(),
+            );
+            let got = land(&plan, &file, &[0, 7, 31], 36);
+            let bytes = plan.chunks.iter().map(|c| c.len()).sum::<usize>();
+            assert_eq!((&got, bytes), (&expected, read), "chunk {size}");
+        }
     }
 
     fn check_plan(plan: &LoadPlan, chunk_size: usize) {
@@ -962,7 +998,7 @@ mod tests {
         // section at an odd offset, read in chunks that start mid-block
         let (offset, tensor) = (4099, 64 * 600);
         let (path, file, data) = random_file("sliced", offset + tensor + 777);
-        let intervals = [vec![3..60], vec![10..50, 200..260]];
+        let intervals = [vec![3..18, 26..35, 42..60], vec![10..50, 200..260]];
         let indexers: Vec<Vec<TensorIndexer>> = intervals
             .iter()
             .map(|d| d.iter().map(|r| TensorIndexer::from(r.clone())).collect())
@@ -973,7 +1009,7 @@ mod tests {
             vec![sp(r.read.start, r.read.end), sp(tensor, tensor + 777)],
             vec![Some(r.copies), None],
             offset,
-            NonZeroUsize::new(5000).unwrap(),
+            NonZeroUsize::new(4900).unwrap(),
         );
         let (dsts, len) = ([0, packed], packed + 777);
         let mut expected = slice_bytes(&data[offset..], &[64, 300], 2, &intervals);
@@ -983,10 +1019,14 @@ mod tests {
             if cold {
                 evict(&file);
             }
+            let mut read = 0;
             let got = land_read(&plan, &dsts, len, |slab, at, n| {
+                read += n;
                 source.read(slab, at, n).unwrap()
             });
-            assert_eq!(got, expected, "{direct:?}");
+            // Skip the 4900-byte gap (one chunk), read through the 4300-byte one.
+            let bytes = r.read.len() - 4900 + 777;
+            assert_eq!((&got, read), (&expected, bytes), "{direct:?}");
         }
         std::fs::remove_file(path).unwrap();
     }
