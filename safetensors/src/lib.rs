@@ -21,7 +21,7 @@ mod lib {
         pub use alloc::borrow::Cow;
         pub use alloc::collections::BTreeMap;
         pub use alloc::string::{String, ToString};
-        pub use alloc::vec::Vec;
+        pub use alloc::vec::{IntoIter, Vec};
         pub use hashbrown::{HashMap, hash_map::Entry};
     }
     #[cfg(feature = "std")]
@@ -29,7 +29,7 @@ mod lib {
         pub use std::borrow::Cow;
         pub use std::collections::{BTreeMap, HashMap, hash_map::Entry};
         pub use std::string::{String, ToString};
-        pub use std::vec::Vec;
+        pub use std::vec::{IntoIter, Vec};
     }
     /// choose std or no_std to export by feature flag
     #[cfg(not(feature = "std"))]
