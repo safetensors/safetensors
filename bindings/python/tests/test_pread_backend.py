@@ -418,6 +418,17 @@ class PrefetchMpsTests(unittest.TestCase):
         for name, expected in source.items():
             self.assertTrue(torch.equal(loaded[name].cpu(), expected), name)
 
+    def test_load_file_to_mps(self):
+        # through prefetch, from either backend, keys in file order
+        with safe_open(self.path, framework="pt") as f:
+            names = f.offset_keys()
+        for backend in ("mmap", "pread"):
+            sd = load_file_pt(self.path, device="mps", backend=backend)
+            self.assertEqual(list(sd), names)
+            for name, expected in SOURCE_TENSORS.items():
+                self.assertEqual(sd[name].device.type, "mps", name)
+                self.assertTrue(_tensors_equal(sd[name].cpu(), expected), name)
+
     def test_closing_releases_the_tensors_not_taken(self):
         with safe_open(self.path, framework="pt", device="mps") as f:
             loader = f.prefetch()
@@ -921,10 +932,14 @@ class PrefetchCudaTests(unittest.TestCase):
         self._assert_matches_source(load_file_pt(out, device="cuda:0"))
 
     def test_load_file_to_cuda(self):
-        # through prefetch, onto the handle's device, from either backend
+        # through prefetch, onto the handle's device, from either backend, keys
+        # in file order
+        with safe_open(self.path, framework="pt") as f:
+            names = f.offset_keys()
         for i in range(min(2, torch.cuda.device_count())):
             for backend in ("mmap", "pread"):
                 sd = load_file_pt(self.path, device=f"cuda:{i}", backend=backend)
+                self.assertEqual(list(sd), names)
                 self._assert_matches_source(sd)
                 self.assertTrue(all(t.device.index == i for t in sd.values()))
 
