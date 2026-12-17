@@ -84,6 +84,35 @@ class LoadTestCase(unittest.TestCase):
             self.assertEqual(loaded[k].dtype, v.dtype)
             self.assertTrue(mx.array_equal(loaded[k], v))
 
+    def test_save_reads_mlx_arrays_without_numpy(self):
+        dtypes = [
+            mx.bool_,
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+            mx.float16,
+            mx.bfloat16,
+            mx.float32,
+            mx.complex64,
+        ]
+        values = mx.arange(24, dtype=mx.float32) % 5
+        data = {str(d): values.astype(d).reshape(2, 3, 4) for d in dtypes}
+        data["scalar"] = mx.array(3, dtype=mx.int64)
+        data["empty"] = mx.zeros((2, 0), dtype=mx.bfloat16)
+        data["strided"] = values[::2]
+        with mock.patch.object(np, "asarray", side_effect=AssertionError("numpy")):
+            saved = save(data)
+        loaded = load(saved)
+        for k, v in data.items():
+            self.assertEqual(loaded[k].dtype, v.dtype, k)
+            self.assertEqual(loaded[k].shape, v.shape, k)
+            self.assertTrue(mx.array_equal(loaded[k], v), k)
+
     def test_save_big_endian(self):
         loaded = load(save({"a": np.arange(4, dtype=">i4")}))
         self.assertEqual(loaded["a"].dtype, mx.int32)

@@ -144,19 +144,42 @@ def load_file(
         return f.get_tensors()
 
 
+# the dtypes MLX has, by their safetensors name
+_DTYPE_NAMES = {
+    mx.bool_: "bool",
+    mx.uint8: "uint8",
+    mx.uint16: "uint16",
+    mx.uint32: "uint32",
+    mx.uint64: "uint64",
+    mx.int8: "int8",
+    mx.int16: "int16",
+    mx.int32: "int32",
+    mx.int64: "int64",
+    mx.float16: "float16",
+    mx.bfloat16: "bfloat16",
+    mx.float32: "float32",
+    mx.float64: "float64",
+    mx.complex64: "complex64",
+}
+
+
 def _flatten(tensors: Dict[str, mx.array]) -> Dict[str, TensorSpec]:
     flattened = {}
     for k, v in tensors.items():
-        # numpy has no bfloat16: the bytes cross as uint16
-        bf16 = isinstance(v, mx.array) and v.dtype == mx.bfloat16
-        array = np.asarray(v.view(mx.uint16) if bf16 else v)
-        # C order and little-endian, in one copy at most
-        array = np.asarray(array, dtype=array.dtype.newbyteorder("<"), order="C")
-        flattened[k] = TensorSpec(
-            dtype="bfloat16" if bf16 else array.dtype.name,
-            shape=array.shape,
-            data=array.reshape(-1).view(np.uint8),
-        )
+        if not isinstance(v, mx.array):
+            # a numpy array, or anything numpy reads
+            flattened.update(numpy._flatten({k: np.asarray(v)}))
+            continue
+        if v.size == 0:
+            data = b""
+        else:
+            # an MLX array gives its bytes itself, evaluated, without a copy
+            data = memoryview(v)
+            if not data.c_contiguous:
+                data = memoryview(mx.contiguous(v))
+            # as bytes: the buffer of a scalar has no shape
+            data = data.cast("B")
+        flattened[k] = TensorSpec(dtype=_DTYPE_NAMES[v.dtype], shape=v.shape, data=data)
     return flattened
 
 
