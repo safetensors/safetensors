@@ -300,7 +300,7 @@ impl Source for FileHandle {
     fn unstaged(&self) -> Option<&dyn ReadAt> {
         // a direct read needs the alignment of a slab
         #[cfg(target_os = "linux")]
-        if self.direct.is_some() {
+        if self.direct().is_some() {
             return None;
         }
         #[cfg(target_os = "macos")]
@@ -557,15 +557,20 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_source_falls_back_when_direct_is_refused() {
+        use crate::engine::transfer::Source;
+
         // a direct read into a misaligned buffer fails with EINVAL
         let (path, file, data) = random_file("einval", 3 * DIRECT_ALIGN);
         let (mut buf, at) = slab_buf(SLAB_SIZE, 1);
         let source = FileHandle::new(file.clone(), Some(true), true);
         if let Some(direct) = &source.direct {
             evict(&file);
+            assert!(source.unstaged().is_none());
             let head = source.read(&mut buf[at.clone()], 5, 5000).unwrap();
             assert_eq!(&buf[at.start + head..][..5000], &data[5..5005]);
             assert!(!direct.ok.load(std::sync::atomic::Ordering::Relaxed));
+            // the reads are buffered from here on: no slab needed
+            assert!(source.unstaged().is_some());
         } else {
             eprintln!("skipped: no direct reads in {:?}", std::env::temp_dir());
         }
