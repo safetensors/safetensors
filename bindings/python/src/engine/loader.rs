@@ -47,6 +47,8 @@ use super::{
     pool::SlabPool,
     transfer::{self, CHUNK_SIZE, Error, Plan, Sink},
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::{memory::Host, pool::SLAB_SIZE};
 use safetensors::slice::StridedCopy;
 
 #[derive(Debug)]
@@ -118,7 +120,6 @@ impl From<std::io::Error> for LoaderError {
 struct LoaderInner<D> {
     source: FileHandle,
     memory: Memory<Box<dyn Scatter>>,
-    pool: Arc<SlabPool>,
     /// the plan's chunks as the workers claim them, and the first error
     transfer: Plan,
     /// per span, the owner of its destination; `None` until provided, and once
@@ -306,6 +307,24 @@ impl<D: Send + 'static> Loader<D> {
         Self::start(file, direct, threads, plan, space, pool)
     }
 
+    /// As [`Self::load`], to host memory: destinations are host addresses, and
+    /// [`Feed::provide`] ignores its stream.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn load_host(
+        file: Arc<File>,
+        direct: Option<bool>,
+        in_file_offset: usize,
+        threads: usize,
+        spans: Vec<Span>,
+        strided_copies: Vec<Option<Vec<StridedCopy>>>,
+    ) -> Result<Self, LoaderError> {
+        let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
+        // no more slabs than the workers [`Self::start`] keeps
+        let slabs = threads.clamp(1, plan.file_chunks().len().max(1));
+        let pool = SlabPool::host(slabs, SLAB_SIZE);
+        Self::start(file, direct, threads, plan, Box::new(Host), pool)
+    }
+
     /// Starts the workers of a load to `space`, which stage chunks in `pool`.
     fn start(
         file: Arc<File>,
@@ -324,16 +343,17 @@ impl<D: Send + 'static> Loader<D> {
             transfer: Plan::new(chunks),
             owners: (0..memory.spans()).map(|_| Mutex::new(None)).collect(),
             memory,
-            pool,
             released: Mutex::new(false),
             workers: Mutex::new(Vec::with_capacity(threads)),
         });
         let loader = Self { inner };
         for _ in 0..threads {
             let inner = loader.inner.clone();
+            // the workers hold the pool: its memory is freed once they exited
+            let pool = pool.clone();
             let spawned = std::thread::Builder::new().spawn(move || {
                 inner.memory.space().enter();
-                transfer::work(&inner.transfer, &inner.source, &inner.memory, &inner.pool)
+                transfer::work(&inner.transfer, &inner.source, &inner.memory, &pool)
             });
             // on failure, dropping the loader stops and joins the workers already started
             loader.inner.workers.lock().unwrap().push(spawned?);
