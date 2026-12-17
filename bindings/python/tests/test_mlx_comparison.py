@@ -22,6 +22,7 @@ if platform.system() == "Darwin":
     if HAS_MLX:
         from safetensors import safe_open
         from safetensors.mlx import load, load_file, save, save_file
+        from safetensors.numpy import save_file as np_save_file
 
 
 # MLX only exists on Mac
@@ -112,6 +113,45 @@ class LoadTestCase(unittest.TestCase):
             self.assertEqual(loaded[k].dtype, v.dtype, k)
             self.assertEqual(loaded[k].shape, v.shape, k)
             self.assertTrue(mx.array_equal(loaded[k], v), k)
+
+    def test_load_builds_mlx_arrays_without_numpy(self):
+        values = mx.arange(24, dtype=mx.float32) % 5
+        data = {
+            "f32": values.reshape(2, 3, 4),
+            "bf16": values.astype(mx.bfloat16),
+            "bool": values > 2,
+            "c64": values.astype(mx.complex64),
+            "scalar": mx.array(3, dtype=mx.int64),
+            "empty": mx.zeros((2, 0), dtype=mx.bfloat16),
+        }
+        local = "./tests/data/mlx_without_numpy.safetensors"
+        save_file(data, local)
+        with open(local, "rb") as f:
+            saved = f.read()
+        with mock.patch.object(np, "frombuffer", side_effect=AssertionError("numpy")):
+            loaded = [load(saved)]
+            for backend in ("mmap", "pread"):
+                with safe_open(local, framework="mlx", backend=backend) as f:
+                    loaded.append({k: f.get_tensor(k) for k in f.keys()})
+                    rows = f.get_slice("f32")[1:, :2]
+                    self.assertTrue(mx.array_equal(rows, data["f32"][1:, :2]))
+        for tensors in loaded:
+            for k, v in data.items():
+                self.assertEqual(tensors[k].dtype, v.dtype, k)
+                self.assertEqual(tensors[k].shape, v.shape, k)
+                self.assertTrue(mx.array_equal(tensors[k], v), k)
+
+    def test_float64_loads_as_float32(self):
+        # MLX has no float64 on the GPU: numpy reads it and MLX converts it
+        local = "./tests/data/mlx_float64.safetensors"
+        np_save_file({"a": np.arange(4, dtype=np.float64)}, local)
+        with open(local, "rb") as f:
+            from_bytes = load(f.read())["a"]
+        with safe_open(local, framework="mlx") as f:
+            from_file = f.get_tensor("a")
+        for loaded in (from_bytes, from_file, load_file(local)["a"]):
+            self.assertEqual(loaded.dtype, mx.float32)
+            self.assertTrue(mx.array_equal(loaded, mx.arange(4, dtype=mx.float32)))
 
     def test_save_big_endian(self):
         loaded = load(save({"a": np.arange(4, dtype=">i4")}))

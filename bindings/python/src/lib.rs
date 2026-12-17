@@ -3523,6 +3523,13 @@ fn create_tensor<'a>(
     device: &'a Device,
 ) -> PyResult<Py<PyAny>> {
     Python::attach(|py| -> PyResult<Py<PyAny>> {
+        if *framework == Framework::Mlx {
+            let core = PyModule::import(py, intern!(py, "mlx.core"))?;
+            // a dtype MLX lacks goes through numpy below, and MLX converts it
+            if let Some(dtype) = mlx_dtype(&core, dtype) {
+                return mlx_array(&core, dtype, shape, array);
+            }
+        }
         let (module, is_numpy): (&PyBound<'_, PyModule>, bool) = match framework {
             Framework::Pytorch => (
                 TORCH_MODULE
@@ -3553,9 +3560,6 @@ fn create_tensor<'a>(
                 (get_module(py, &NUMPY_MODULE)?, true)
             }
         };
-        // numpy has no bfloat16: the bytes reach MLX as uint16
-        let mlx_bf16 = *framework == Framework::Mlx && dtype == Dtype::BF16;
-        let dtype = if mlx_bf16 { Dtype::U16 } else { dtype };
         let dtype: Py<PyAny> = get_pydtype(module, dtype, is_numpy)?;
         let count: usize = shape.iter().product();
         let shape = shape.to_vec();
@@ -3615,13 +3619,9 @@ fn create_tensor<'a>(
                     Ok(MLX_MODULE.get_or_init_py_attached(py, || module.into()))
                 })?
                 .bind(py);
-                let core = module.getattr(intern!(py, "core"))?;
-                let tensor = core.call_method1("array", (tensor,))?;
-                if mlx_bf16 {
-                    tensor.call_method1("view", (core.getattr(intern!(py, "bfloat16"))?,))?
-                } else {
-                    tensor
-                }
+                module
+                    .getattr(intern!(py, "core"))?
+                    .call_method1("array", (tensor,))?
             }
             Framework::Paddle => {
                 let module = Python::attach(|py| -> PyResult<&Py<PyModule>> {
@@ -3652,6 +3652,28 @@ fn create_tensor<'a>(
         // let tensor = tensor.into_py_bound(py);
         Ok(tensor.into())
     })
+}
+
+/// An MLX array of `dtype` and `shape` holding a copy of `bytes`, a buffer of
+/// its bytes
+fn mlx_array(
+    core: &PyBound<'_, PyModule>,
+    dtype: Py<PyAny>,
+    shape: &[usize],
+    bytes: Py<PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let py = core.py();
+    let empty = shape.contains(&0);
+    let shape = (shape.to_vec(),);
+    let array = if empty {
+        let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+        core.call_method(intern!(py, "zeros"), shape, Some(&kwargs))?
+    } else {
+        core.call_method1(intern!(py, "array"), (bytes,))?
+            .call_method1(intern!(py, "view"), (dtype,))?
+            .call_method1(intern!(py, "reshape"), shape)?
+    };
+    Ok(array.unbind())
 }
 
 /// A new numpy or MLX array for `meta`'s span of `size` bytes, and the address
