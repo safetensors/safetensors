@@ -543,6 +543,12 @@ pub(super) mod tests {
                     let head = source
                         .read(&mut buf[at.clone()], offset as u64, len)
                         .unwrap();
+                    // the bytes alone prove nothing: an unaligned read gets the same ones
+                    // through the page cache
+                    #[cfg(target_os = "macos")]
+                    if direct == Some(true) {
+                        assert_eq!(head, offset % DIRECT_ALIGN);
+                    }
                     assert_eq!(
                         &buf[at.start + head..][..len],
                         &data[offset..offset + len],
