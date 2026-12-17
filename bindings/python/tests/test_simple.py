@@ -138,6 +138,19 @@ class TestCase(unittest.TestCase):
         self.assertEqual(out1[8:].index(b"\x00") + 8, 104)
         self.assertEqual((out1[8:].index(b"\x00") + 8) % 8, 0)
 
+    def test_keys_are_sorted_by_name(self):
+        tensors = {
+            "z": np.zeros(1, dtype=np.float32),
+            "a": np.zeros(1, dtype=np.uint8),
+            "m": np.zeros(1, dtype=np.int16),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "keys.safetensors"
+            save_file(tensors, path)
+            with safe_open(path, framework="np") as f:
+                self.assertEqual(f.keys(), ["a", "m", "z"])
+                self.assertEqual(f.offset_keys(), ["z", "m", "a"])
+
     def test_save_file_returns_layout(self):
         tensors = {
             "b": np.arange(6, dtype=np.float32).reshape(2, 3),
