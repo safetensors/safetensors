@@ -98,7 +98,11 @@ class TestCase(unittest.TestCase):
             np.testing.assert_array_equal(tensor, tensors[name])
 
     def test_serialization_metadata_deterministic(self):
-        tensors = {"test": np.zeros((2, 2), dtype=np.int32)}
+        tensors = {
+            "weight": np.arange(6, dtype=np.int32).reshape(2, 3),
+            "empty": np.empty(0, dtype=np.int32),
+            "bias": np.array([0.25, -0.5], dtype=np.float32),
+        }
         metadata = {k: k for k in ["e", "b", "d", "a", "c"]}
         out = save(tensors, metadata=metadata)
         self.assertIn(b'{"a":"a","b":"b","c":"c","d":"d","e":"e"}', out)
