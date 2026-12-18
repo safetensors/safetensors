@@ -1067,7 +1067,7 @@ impl Allocation {
                                 .extract()
                         };
                         if free().is_ok_and(|free| free >= self.warm[i]) {
-                            self.warming = get_pydtype(torch, Dtype::U8, false)
+                            self.warming = get_pydtype(torch, Dtype::U8, &Framework::Pytorch)
                                 .and_then(|uint8| {
                                     torch_empty_cuda(py, torch, &uint8, &[self.warm[i]], kwargs)
                                 })
@@ -1646,7 +1646,7 @@ impl Open {
 
             // before anything is allocated: F6 has no torch dtype, and older torch
             // lacks the newest ones
-            let dtype = get_pydtype(torch, info.dtype, false).map_err(|_| {
+            let dtype = get_pydtype(torch, info.dtype, &Framework::Pytorch).map_err(|_| {
                 SafetensorError::new_err(format!(
                     "prefetch cannot hand out dtype {:?}: torch has no matching dtype",
                     info.dtype
@@ -1939,8 +1939,9 @@ impl Open {
                     } else {
                         info.dtype
                     };
-                    let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
-                    let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, false)?;
+                    let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
+                    let paddle_uint8: Py<PyAny> =
+                        get_pydtype(paddle, Dtype::U8, &Framework::Paddle)?;
                     let mut shape = info.shape.to_vec();
                     if cur_type == Dtype::F4 {
                         let n = shape.len();
@@ -1987,7 +1988,8 @@ impl Open {
                         };
                         if let Some(intermediary_dtype) = intermediary_dtype {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(paddle, intermediary_dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(paddle, intermediary_dtype, &Framework::Paddle)?;
                             tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                         }
                         let numpy = tensor
@@ -1998,7 +2000,8 @@ impl Open {
                         tensor = paddle.getattr(intern!(py, "to_tensor"))?.call1((numpy,))?;
                         if intermediary_dtype.is_some() {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(paddle, cur_type, &Framework::Paddle)?;
                             tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                         }
                     }
@@ -2023,8 +2026,9 @@ impl Open {
             Storage::Torch(storage) => {
                 Python::attach(|py| -> PyResult<Py<PyAny>> {
                     let torch = get_module(py, &TORCH_MODULE)?;
-                    let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, false)?;
-                    let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
+                    let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, &Framework::Pytorch)?;
+                    let torch_uint8: Py<PyAny> =
+                        get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
                     let device: Py<PyAny> = self.device.clone().into_pyobject(py)?.into();
                     let kwargs = [
                         (intern!(py, "dtype"), torch_uint8),
@@ -2077,7 +2081,8 @@ impl Open {
                         };
                         if let Some(intermediary_dtype) = intermediary_dtype {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(torch, intermediary_dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(torch, intermediary_dtype, &Framework::Pytorch)?;
                             let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                             tensor = tensor
                                 .getattr(intern!(py, "view"))?
@@ -2091,7 +2096,8 @@ impl Open {
                         tensor = torch.getattr(intern!(py, "from_numpy"))?.call1((numpy,))?;
                         if intermediary_dtype.is_some() {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(torch, info.dtype, &Framework::Pytorch)?;
                             let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                             tensor = tensor
                                 .getattr(intern!(py, "view"))?
@@ -2339,7 +2345,7 @@ impl Open {
                 let info = self.metadata.info(&name).ok_or_else(|| {
                     SafetensorError::new_err(format!("File does not contain tensor {name}"))
                 })?;
-                match get_pydtype(module, info.dtype, numpy) {
+                match get_pydtype(module, info.dtype, &self.framework) {
                     Ok(dtype) if info.dtype != Dtype::F4 => infos.push((name, info, dtype)),
                     _ => return Ok(None),
                 }
@@ -2944,8 +2950,8 @@ impl PySafeSlice {
             }
             Storage::Torch(storage) => Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let torch = get_module(py, &TORCH_MODULE)?;
-                let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
-                let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
+                let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
+                let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
                 let kwargs = [(intern!(py, "dtype"), torch_uint8)].into_py_dict(py)?;
                 let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                 let shape = self.info.shape.to_vec();
@@ -2988,7 +2994,8 @@ impl PySafeSlice {
                     };
                     if let Some(intermediary_dtype) = intermediary_dtype {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(torch, intermediary_dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(torch, intermediary_dtype, &Framework::Pytorch)?;
                         let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                         tensor = tensor
                             .getattr(intern!(py, "view"))?
@@ -3002,7 +3009,8 @@ impl PySafeSlice {
                     tensor = torch.getattr(intern!(py, "from_numpy"))?.call1((numpy,))?;
                     if intermediary_dtype.is_some() {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
                         let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                         tensor = tensor
                             .getattr(intern!(py, "view"))?
@@ -3028,8 +3036,8 @@ impl PySafeSlice {
                 } else {
                     self.info.dtype
                 };
-                let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
-                let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, false)?;
+                let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
+                let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, &Framework::Paddle)?;
                 let shape = self.info.shape.to_vec();
                 let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
                 let start = (self.info.data_offsets.0 + self.offset) as isize;
@@ -3066,7 +3074,8 @@ impl PySafeSlice {
                     };
                     if let Some(intermediary_dtype) = intermediary_dtype {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(paddle, intermediary_dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(paddle, intermediary_dtype, &Framework::Paddle)?;
                         tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                     }
                     let numpy = tensor
@@ -3077,7 +3086,7 @@ impl PySafeSlice {
                     tensor = paddle.getattr(intern!(py, "to_tensor"))?.call1((numpy,))?;
                     if intermediary_dtype.is_some() {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
+                        let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
                         tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                     }
                 }
@@ -3362,7 +3371,7 @@ impl<'py> PinnedCpuDest<'py> {
         logical_shape: &[usize],
         nbytes: usize,
     ) -> PyResult<Self> {
-        let dtype_obj: Py<PyAny> = get_pydtype(torch, dtype, false)?;
+        let dtype_obj: Py<PyAny> = get_pydtype(torch, dtype, &Framework::Pytorch)?;
         let storage_shape = torch_storage_shape(dtype, logical_shape)?;
         let shape_obj: Py<PyAny> = storage_shape.into_pyobject(py)?.into();
         let cpu_device: Py<PyAny> = "cpu".into_pyobject(py)?.into();
@@ -3395,7 +3404,7 @@ fn create_tensor<'a>(
     device: &'a Device,
 ) -> PyResult<Py<PyAny>> {
     Python::attach(|py| -> PyResult<Py<PyAny>> {
-        let (module, is_numpy): (&PyBound<'_, PyModule>, bool) = match framework {
+        let (module, library) = match framework {
             Framework::Pytorch => (
                 TORCH_MODULE
                     .get()
@@ -3403,7 +3412,7 @@ fn create_tensor<'a>(
                         SafetensorError::new_err(format!("Could not find module {framework}",))
                     })?
                     .bind(py),
-                false,
+                Framework::Pytorch,
             ),
             frame => {
                 // Attempt to load the frameworks
@@ -3422,13 +3431,13 @@ fn create_tensor<'a>(
                     _ => {}
                 };
 
-                (get_module(py, &NUMPY_MODULE)?, true)
+                (get_module(py, &NUMPY_MODULE)?, Framework::Numpy)
             }
         };
         // numpy has no bfloat16: the bytes reach MLX as uint16
         let mlx_bf16 = *framework == Framework::Mlx && dtype == Dtype::BF16;
         let dtype = if mlx_bf16 { Dtype::U16 } else { dtype };
-        let dtype: Py<PyAny> = get_pydtype(module, dtype, is_numpy)?;
+        let dtype: Py<PyAny> = get_pydtype(module, dtype, &library)?;
         let count: usize = shape.iter().product();
         let shape = shape.to_vec();
         let tensor = if count == 0 {
@@ -3526,56 +3535,51 @@ fn create_tensor<'a>(
     })
 }
 
+/// The dtype object of `framework` for `dtype`, found in `module`, that
+/// framework's module: numpy's for the frameworks handed numpy arrays.
 fn get_pydtype(
     module: &PyBound<'_, PyModule>,
     dtype: Dtype,
-    is_numpy: bool,
+    framework: &Framework,
 ) -> PyResult<Py<PyAny>> {
-    Python::attach(|py| {
-        let dtype: Py<PyAny> = match dtype {
-            Dtype::F64 => module.getattr(intern!(py, "float64"))?.into(),
-            Dtype::F32 => module.getattr(intern!(py, "float32"))?.into(),
-            Dtype::BF16 => {
-                if is_numpy {
-                    module
-                        .getattr(intern!(py, "dtype"))?
-                        .call1(("bfloat16",))?
-                        .into()
-                } else {
-                    module.getattr(intern!(py, "bfloat16"))?.into()
-                }
-            }
-            Dtype::F16 => module.getattr(intern!(py, "float16"))?.into(),
-            Dtype::U64 => module.getattr(intern!(py, "uint64"))?.into(),
-            Dtype::I64 => module.getattr(intern!(py, "int64"))?.into(),
-            Dtype::U32 => module.getattr(intern!(py, "uint32"))?.into(),
-            Dtype::I32 => module.getattr(intern!(py, "int32"))?.into(),
-            Dtype::U16 => module.getattr(intern!(py, "uint16"))?.into(),
-            Dtype::I16 => module.getattr(intern!(py, "int16"))?.into(),
-            Dtype::U8 => module.getattr(intern!(py, "uint8"))?.into(),
-            Dtype::I8 => module.getattr(intern!(py, "int8"))?.into(),
-            Dtype::BOOL => {
-                if is_numpy {
-                    py.import("builtins")?.getattr(intern!(py, "bool"))?.into()
-                } else {
-                    module.getattr(intern!(py, "bool"))?.into()
-                }
-            }
-            Dtype::F8_E4M3 => module.getattr(intern!(py, "float8_e4m3fn"))?.into(),
-            Dtype::F8_E4M3FNUZ => module.getattr(intern!(py, "float8_e4m3fnuz"))?.into(),
-            Dtype::F8_E5M2 => module.getattr(intern!(py, "float8_e5m2"))?.into(),
-            Dtype::F8_E5M2FNUZ => module.getattr(intern!(py, "float8_e5m2fnuz"))?.into(),
-            Dtype::F8_E8M0 => module.getattr(intern!(py, "float8_e8m0fnu"))?.into(),
-            Dtype::F4 => module.getattr(intern!(py, "float4_e2m1fn_x2"))?.into(),
-            Dtype::C64 => module.getattr(intern!(py, "complex64"))?.into(),
-            dtype => {
-                return Err(SafetensorError::new_err(format!(
-                    "Dtype not understood: {dtype}"
-                )));
-            }
-        };
-        Ok(dtype)
-    })
+    use Framework::{Paddle, Pytorch};
+    let py = module.py();
+    let unknown = || SafetensorError::new_err(format!("Dtype not understood: {dtype}"));
+    let name = match (dtype, framework) {
+        (Dtype::BOOL, Pytorch | Paddle) => "bool",
+        (Dtype::BOOL, _) => {
+            return Ok(py
+                .import("builtins")?
+                .getattr(intern!(py, "bool"))?
+                .unbind());
+        }
+        (Dtype::BF16, Pytorch | Paddle) => "bfloat16",
+        // numpy has it once `ml_dtypes` is imported
+        (Dtype::BF16, _) => {
+            let dtype = module.getattr(intern!(py, "dtype"))?;
+            return Ok(dtype.call1(("bfloat16",))?.unbind());
+        }
+        (Dtype::F64, _) => "float64",
+        (Dtype::F32, _) => "float32",
+        (Dtype::F16, _) => "float16",
+        (Dtype::U64, _) => "uint64",
+        (Dtype::I64, _) => "int64",
+        (Dtype::U32, _) => "uint32",
+        (Dtype::I32, _) => "int32",
+        (Dtype::U16, _) => "uint16",
+        (Dtype::I16, _) => "int16",
+        (Dtype::U8, _) => "uint8",
+        (Dtype::I8, _) => "int8",
+        (Dtype::C64, _) => "complex64",
+        (Dtype::F8_E4M3, _) => "float8_e4m3fn",
+        (Dtype::F8_E4M3FNUZ, _) => "float8_e4m3fnuz",
+        (Dtype::F8_E5M2, _) => "float8_e5m2",
+        (Dtype::F8_E5M2FNUZ, _) => "float8_e5m2fnuz",
+        (Dtype::F8_E8M0, _) => "float8_e8m0fnu",
+        (Dtype::F4, _) => "float4_e2m1fn_x2",
+        _ => return Err(unknown()),
+    };
+    Ok(module.getattr(name)?.unbind())
 }
 
 /// `err` on `path` as the `OSError` Python raises for it: Python picks
