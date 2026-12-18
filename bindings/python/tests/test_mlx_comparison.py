@@ -97,13 +97,22 @@ class LoadTestCase(unittest.TestCase):
         }
         local = "./tests/data/mlx_shapes.safetensors"
         save_file(data, local)
+        mx_zeros = mx.zeros
         for backend in ["mmap", "pread"]:
-            with mock.patch.object(mx, "zeros", wraps=mx.zeros) as zeros:
+            allocated = []
+
+            def track(*args, **kwargs):
+                allocated.append(mx_zeros(*args, **kwargs))
+                return allocated[-1]
+
+            with mock.patch.object(mx, "zeros", side_effect=track) as zeros:
                 loaded = load_file(local, backend=backend)
-            # the parallel read allocates the arrays on the CPU stream
+            # the parallel read allocates the arrays on the CPU stream, and they
+            # are the ones handed out
             self.assertEqual(zeros.call_count, len(data))
             for call in zeros.call_args_list:
                 self.assertEqual(call.kwargs["stream"], mx.cpu)
+            self.assertCountEqual(map(id, loaded.values()), map(id, allocated))
             self.assertEqual(loaded.keys(), data.keys())
             for k, v in data.items():
                 self.assertEqual(loaded[k].dtype, v.dtype)
