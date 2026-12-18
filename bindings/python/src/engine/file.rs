@@ -1,23 +1,37 @@
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs::File, ops::Range, os::unix::fs::FileExt, sync::Arc};
+#[cfg(target_os = "linux")]
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use super::{
     pool::Slab,
-    transfer::{Error, Source, Staged},
+    transfer::{Error, ReadAt, Source, Staged},
+};
+#[cfg(target_os = "linux")]
+use super::{
+    pool::SlabPool,
+    transfer::{CHUNK_SIZE, Plan, Sink, transfer},
 };
 
 /// The largest alignment of offset, length and buffer a direct read may need
 pub(super) const DIRECT_ALIGN: usize = 4096;
 
-/// A file read with `O_DIRECT` where the filesystem allows it
-pub(super) struct DirectFile {
+/// A file read or written with `O_DIRECT` where the filesystem allows it; on
+/// macOS, read with `F_NOCACHE`
+pub(super) struct FileHandle {
     file: Arc<File>,
     #[cfg(target_os = "linux")]
-    direct: Option<Direct>,
+    direct: Option<DirectFd>,
+    /// of a file written: a direct write pads the chunk that ends there
+    #[cfg(target_os = "linux")]
+    size: u64,
+    #[cfg(target_os = "macos")]
+    uncached: Option<File>,
 }
 
-impl DirectFile {
+impl FileHandle {
     /// `direct` as in [`Loader::load`]. Direct reads need `aligned_slabs` and a
     /// filesystem that supports them; reads go through the page cache otherwise.
     pub(super) fn new(file: Arc<File>, direct: Option<bool>, aligned_slabs: bool) -> Self {
@@ -25,7 +39,12 @@ impl DirectFile {
         {
             use std::os::fd::AsRawFd;
             let direct = match direct {
-                Some(true) | None if aligned_slabs => Direct::open(&file, direct.is_none()),
+                Some(true) | None if aligned_slabs => DirectFd::open(
+                    &file,
+                    DirectMode::Read {
+                        cached_first: direct.is_none(),
+                    },
+                ),
                 _ => None,
             };
             if direct.is_none() {
@@ -36,24 +55,40 @@ impl DirectFile {
                 let _ =
                     unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
             }
-            Self { file, direct }
+            Self {
+                file,
+                direct,
+                size: 0,
+            }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let uncached = match direct {
+                Some(true) if aligned_slabs => uncached(&file),
+                _ => None,
+            };
+            Self { file, uncached }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (direct, aligned_slabs);
             Self { file }
         }
     }
 
+    /// The direct descriptor, until a direct read or write failed with `EINVAL`
+    #[cfg(target_os = "linux")]
+    fn direct(&self) -> Option<&DirectFd> {
+        self.direct
+            .as_ref()
+            .filter(|d| d.ok.load(Ordering::Relaxed))
+    }
+
     /// Reads `len` bytes at `offset` into `slab`, aligned to [`DIRECT_ALIGN`] and
     /// at least `len + 2 * DIRECT_ALIGN` long, and returns where they start in it.
     pub(super) fn read(&self, slab: &mut [u8], offset: u64, len: usize) -> std::io::Result<usize> {
         #[cfg(target_os = "linux")]
-        if let Some(direct) = self
-            .direct
-            .as_ref()
-            .filter(|d| d.ok.load(Ordering::Relaxed))
-        {
+        if let Some(direct) = self.direct() {
             if direct.cached_first && read_cached(&self.file, &mut slab[..len], offset) == len {
                 return Ok(0);
             }
@@ -64,44 +99,286 @@ impl DirectFile {
                 res => return res,
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(file) = &self.uncached {
+            // only a read from an aligned offset skips the page cache
+            let head = (offset % DIRECT_ALIGN as u64) as usize;
+            file.read_exact_at(&mut slab[..head + len], offset - head as u64)?;
+            return Ok(head);
+        }
         self.file.read_exact_at(&mut slab[..len], offset)?;
         Ok(0)
     }
+
+    /// `file`, empty, to write `size` bytes to, through the page cache unless
+    /// `direct`; the bytes are allocated now.
+    #[cfg(target_os = "linux")]
+    pub(super) fn create(file: Arc<File>, size: u64, direct: bool) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` holds an open descriptor for the call's duration
+        let allocated = libc::off_t::try_from(size)
+            .is_ok_and(|len| unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) } == 0);
+        if !allocated {
+            file.set_len(size)?;
+        }
+        Ok(Self {
+            direct: direct
+                .then(|| DirectFd::open(&file, DirectMode::Write))
+                .flatten(),
+            file,
+            size,
+        })
+    }
 }
 
-impl Source for DirectFile {
+#[cfg(target_os = "linux")]
+impl Sink for FileHandle {
+    fn drain(&self, mut staged: Staged) -> Result<(), Error> {
+        let offset = staged.file().start;
+        if let Some(direct) = self.direct() {
+            match direct.write(&mut staged, self.size) {
+                Some(Err(e)) if e.raw_os_error() == Some(libc::EINVAL) => {
+                    direct.ok.store(false, Ordering::Relaxed);
+                }
+                Some(written) => return Ok(written?),
+                None => {}
+            }
+        }
+        self.file.write_all_at(staged.bytes(), offset)?;
+        Ok(())
+    }
+}
+
+/// A new file beside a path, renamed over it by [`Self::persist`] and
+/// removed if dropped before
+#[cfg(target_os = "linux")]
+struct TempFile {
+    path: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl TempFile {
+    /// `.tmp` and 6 random letters or digits, in the directory of `path`, with
+    /// the permissions of a new file. Some filesystems can't remove an open
+    /// file: drop the file first.
+    fn beside(path: &Path) -> std::io::Result<(Self, Arc<File>)> {
+        use std::{hash::BuildHasher, os::unix::fs::OpenOptionsExt};
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let mut attempts = 0u32;
+        loop {
+            let mut n = std::collections::hash_map::RandomState::new().hash_one(attempts);
+            let name: String = (0..6)
+                .map(|_| {
+                    let c = CHARS[(n % CHARS.len() as u64) as usize];
+                    n /= CHARS.len() as u64;
+                    c as char
+                })
+                .collect();
+            let temp = dir.join(format!(".tmp{name}"));
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open(&temp);
+            match opened {
+                Ok(file) => return Ok((Self { path: Some(temp) }, Arc::new(file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 1 << 16 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn persist(mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(self.path.as_ref().unwrap(), path)?;
+        self.path = None;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes the `size` bytes `from` holds to a new file, which replaces `path`
+/// once complete: a mapping of a previous `path` keeps its bytes. `direct`:
+/// `Some(true)` writes with `O_DIRECT`, `Some(false)` through the page cache,
+/// `None` with `O_DIRECT` a file larger than a chunk, which a load right after
+/// reads faster from the cache.
+#[cfg(target_os = "linux")]
+pub(super) fn write_file(
+    path: &Path,
+    size: u64,
+    from: &impl Source,
+    pool: &Arc<SlabPool>,
+    threads: usize,
+    direct: Option<bool>,
+) -> Result<(), Error> {
+    let chunk = CHUNK_SIZE.get() as u64;
+    let direct = direct.unwrap_or(size > chunk);
+    let chunks = || -> Box<[Range<u64>]> {
+        (0..size.div_ceil(chunk))
+            .map(|c| c * chunk..((c + 1) * chunk).min(size))
+            .collect()
+    };
+    let temp = || -> std::io::Result<(TempFile, Arc<File>)> {
+        let (temp, file) = TempFile::beside(path)?;
+        // The file keeps the permissions of the one it replaces, where the
+        // filesystem has any.
+        if let Ok(replaced) = std::fs::metadata(path) {
+            let _ = file.set_permissions(replaced.permissions());
+        }
+        Ok((temp, file))
+    };
+    let replaced = (|| {
+        let (temp, file) = temp()?;
+        let to = FileHandle::create(file.clone(), size, direct)?;
+        // The last chunk goes first: a filesystem that only takes a file front
+        // to back refuses it before any byte is written.
+        let mut chunks = chunks().into_vec();
+        let last = chunks.pop().into_iter().collect();
+        transfer(Plan::new(last), from, &to, pool, 1)?;
+        transfer(Plan::new(chunks.into()), from, &to, pool, threads)?;
+        // drops the padding of a direct write
+        file.set_len(size)?;
+        temp.persist(path)?;
+        Ok(())
+    })();
+    match replaced {
+        // Object store mounts only take a file written front to back, with no
+        // truncation or write at an offset; some have no rename either, and
+        // then only take a new file.
+        Err(Error::Io(e)) if refused(&e) => {
+            let front_to_back = |file: Arc<File>| {
+                let to = FileHandle {
+                    file,
+                    direct: None,
+                    size,
+                };
+                transfer(Plan::new(chunks()), from, &to, pool, 1)
+            };
+            if path.exists() {
+                let (temp, file) = temp()?;
+                front_to_back(file)?;
+                Ok(temp.persist(path)?)
+            } else {
+                let file = File::options().write(true).create_new(true).open(path)?;
+                front_to_back(Arc::new(file)).inspect_err(|_| {
+                    let _ = std::fs::remove_file(path);
+                })
+            }
+        }
+        replaced => replaced,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refused(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EINVAL)
+    )
+}
+
+impl Source for FileHandle {
     fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
         let head = self.read(&mut slab, file.start, (file.end - file.start) as usize)?;
         Ok(Staged::new(slab, head, file))
     }
+
+    fn unstaged(&self) -> Option<&dyn ReadAt> {
+        // a direct read needs the alignment of a slab
+        #[cfg(target_os = "linux")]
+        if self.direct.is_some() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.uncached.is_some() {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+impl ReadAt for FileHandle {
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_exact_at(dst, offset)
+    }
+}
+
+/// `file` reopened with `F_NOCACHE`: its reads take what the page cache holds
+/// from it and add nothing to it. `None` when its path now names another file.
+#[cfg(target_os = "macos")]
+fn uncached(file: &File) -> Option<File> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `F_GETPATH` writes at most `PATH_MAX` bytes; `file` holds an open
+    // descriptor for the call's duration
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    let reopened = File::open(std::ffi::OsStr::from_bytes(path.to_bytes())).ok()?;
+    let (a, b) = (file.metadata().ok()?, reopened.metadata().ok()?);
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return None;
+    }
+    // SAFETY: `reopened` holds an open descriptor for the call's duration
+    (unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_NOCACHE, 1) } == 0).then_some(reopened)
+}
+
+/// What a [`DirectFd`] is opened for
+#[cfg(target_os = "linux")]
+enum DirectMode {
+    /// `cached_first`: whether a chunk the page cache holds is read from it
+    Read {
+        cached_first: bool,
+    },
+    Write,
 }
 
 /// The file reopened `O_DIRECT`
 #[cfg(target_os = "linux")]
-struct Direct {
+struct DirectFd {
     file: File,
     /// of offsets, lengths and buffers; divides [`DIRECT_ALIGN`]
     align: usize,
     /// whether a chunk the page cache holds is read from it
     cached_first: bool,
-    /// cleared when a direct read fails with `EINVAL`
+    /// cleared when a direct read or write fails with `EINVAL`
     ok: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
-impl Direct {
-    fn open(file: &File, cached_first: bool) -> Option<Self> {
+impl DirectFd {
+    fn open(file: &File, mode: DirectMode) -> Option<Self> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let write = matches!(mode, DirectMode::Write);
         let align = direct_align(file)?;
         let file = std::fs::OpenOptions::new()
-            .read(true)
+            .read(!write)
+            .write(write)
             .custom_flags(libc::O_DIRECT)
             .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .ok()?;
         Some(Self {
             file,
             align,
-            cached_first,
+            cached_first: matches!(mode, DirectMode::Read { cached_first: true }),
             ok: AtomicBool::new(true),
         })
     }
@@ -123,6 +400,22 @@ impl Direct {
             }
         }
         Ok(head)
+    }
+
+    /// Writes `staged` at its offset in a file of `size` bytes, the chunk that
+    /// ends the file padded with zeros up to the alignment; `None` when the
+    /// offset, length or bytes are not aligned.
+    fn write(&self, staged: &mut Staged, size: u64) -> Option<std::io::Result<()>> {
+        let (offset, len) = (staged.file().start, staged.bytes().len());
+        let len = match staged.file().end == size {
+            true => len.next_multiple_of(self.align),
+            false => len,
+        };
+        let buf = staged.padded(len)?;
+        let aligned = offset % self.align as u64 == 0
+            && len.is_multiple_of(self.align)
+            && buf.as_ptr().addr().is_multiple_of(self.align);
+        aligned.then(|| self.file.write_all_at(buf, offset))
     }
 }
 
@@ -172,14 +465,15 @@ fn read_cached(file: &File, buf: &mut [u8], offset: u64) -> usize {
     let n = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT) };
     n.max(0) as usize
 }
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::ops::Range;
 
     use super::DIRECT_ALIGN;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use {
-        super::DirectFile,
+        super::FileHandle,
         crate::engine::pool::SLAB_SIZE,
         std::{fs::File, sync::Arc},
     };
@@ -196,7 +490,7 @@ pub(super) mod tests {
     }
 
     /// `len` pseudo-random bytes in a new file, and the bytes
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn random_file(name: &str, len: usize) -> (std::path::PathBuf, Arc<File>, Vec<u8>) {
         let mut rng = Rng(len as u64);
         let data: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
@@ -205,13 +499,16 @@ pub(super) mod tests {
         (path.clone(), Arc::new(File::open(path).unwrap()), data)
     }
 
-    /// Drops `file` from the page cache
-    #[cfg(target_os = "linux")]
+    /// Drops `file` from the page cache, on Linux
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn evict(file: &File) {
-        use std::os::fd::AsRawFd;
         file.sync_all().unwrap();
-        // SAFETY: `file` holds an open descriptor for the call's duration
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` holds an open descriptor for the call's duration
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
     }
 
     /// A zeroed buffer of `len` bytes, `misalign` bytes past a [`DIRECT_ALIGN`] boundary
@@ -221,7 +518,7 @@ pub(super) mod tests {
         (buf, at..at + len)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_source_reads_cold_and_cached() {
         // odd offsets, and a tail whose aligned superset reaches past the end of a
@@ -237,7 +534,7 @@ pub(super) mod tests {
         ];
         let (mut buf, at) = slab_buf(SLAB_SIZE, 0);
         for direct in [None, Some(true), Some(false)] {
-            let source = DirectFile::new(file.clone(), direct, true);
+            let source = FileHandle::new(file.clone(), direct, true);
             for cold in [true, false] {
                 for (offset, len) in cases {
                     if cold {
@@ -263,7 +560,7 @@ pub(super) mod tests {
         // a direct read into a misaligned buffer fails with EINVAL
         let (path, file, data) = random_file("einval", 3 * DIRECT_ALIGN);
         let (mut buf, at) = slab_buf(SLAB_SIZE, 1);
-        let source = DirectFile::new(file.clone(), Some(true), true);
+        let source = FileHandle::new(file.clone(), Some(true), true);
         if let Some(direct) = &source.direct {
             evict(&file);
             let head = source.read(&mut buf[at.clone()], 5, 5000).unwrap();

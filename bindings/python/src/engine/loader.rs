@@ -8,13 +8,13 @@
 //! caller (one at a time)
 //!   Feed::provide(dsts, stream)          the next spans' destinations, in plan
 //!                                        order, and an event on `stream`
-//! worker threads, transfer::work from the DirectFile to the Memory
+//! worker threads, transfer::work from the FileHandle to the Memory
 //!   c = the Plan's next chunk            next entry of LoadPlan::chunks
 //!   Memory::wait_ready(c)                c's spans provided (condvar), then
 //!                                        the events of their batches
 //!   slab = SlabPool::acquire()           a pinned host slab from the shared
 //!                                        pool; waits for its previous copy
-//!   DirectFile::fill(c, slab)            one read per chunk
+//!   FileHandle::fill(c, slab)            one read per chunk
 //!   Memory::drain -> CudaDevice::scatter one memcpyAsync per run of adjacent
 //!                                        destinations, on the device stream;
 //!                                        memcpy2DAsync for strided rows;
@@ -40,13 +40,15 @@ use std::{
 };
 
 use super::{
-    cuda::{CudaApi, CudaError, api},
-    cuda_memory::{CudaDevice, CudaEvent, MAX_DEVICES, pinned_pool},
-    file::DirectFile,
-    memory::{LoadPlan, Memory, Span},
+    cuda::{CudaError, api},
+    cuda_memory::{CudaDevice, MAX_DEVICES, pinned_pool},
+    file::FileHandle,
+    memory::{LoadPlan, Memory, Scatter, Span},
     pool::SlabPool,
-    transfer::{self, CHUNK_SIZE, Error, Fence, Plan, Sink},
+    transfer::{self, CHUNK_SIZE, Error, Plan, Sink},
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use super::{memory::Host, pool::SLAB_SIZE};
 use safetensors::slice::StridedCopy;
 
 #[derive(Debug)]
@@ -116,9 +118,8 @@ impl From<std::io::Error> for LoaderError {
 }
 
 struct LoaderInner<D> {
-    source: DirectFile,
-    memory: Memory<CudaDevice>,
-    pool: Arc<SlabPool>,
+    source: FileHandle,
+    memory: Memory<Box<dyn Scatter>>,
     /// the plan's chunks as the workers claim them, and the first error
     transfer: Plan,
     /// per span, the owner of its destination; `None` until provided, and once
@@ -126,8 +127,6 @@ struct LoaderInner<D> {
     owners: Box<[Mutex<Option<D>>]>,
     /// set by `close`: `provide` hands destinations back from then on
     released: Mutex<bool>,
-    api: &'static CudaApi,
-    device: i32,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -210,8 +209,8 @@ impl<D> Feed<D> {
         }
         // the caller's allocator may hand out memory still in use by work queued
         // on the stream it allocated on: workers wait for that work before copying
-        let ready: Arc<dyn Fence> = match CudaEvent::record(inner.api, inner.device, stream as _) {
-            Ok(event) => Arc::new(event),
+        let ready = match inner.memory.space().queued(stream) {
+            Ok(ready) => ready,
             Err(err) => return Err((err.into(), dsts)),
         };
         let first = inner.memory.provided();
@@ -226,7 +225,7 @@ impl<D> Feed<D> {
         // SAFETY: each address is a tensor allocated for its span, kept alive by
         // its owner until `take` hands it out once landed, or `close` returns it
         // once the copies completed
-        unsafe { inner.memory.provide(addrs.into_iter(), Some(ready)) };
+        unsafe { inner.memory.provide(addrs.into_iter(), ready) };
         Ok(())
     }
 
@@ -303,28 +302,58 @@ impl<D: Send + 'static> Loader<D> {
             return Err(LoaderError::InvalidDevice(device));
         }
         let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
-        let memory = Memory::new(plan, CudaDevice::new(cuda_api, device)?);
+        let space = Box::new(CudaDevice::new(cuda_api, device)?);
+        let pool = cuda_api.with_device(device, |_| pinned_pool(cuda_api))?;
+        Self::start(file, direct, threads, plan, space, pool)
+    }
+
+    /// As [`Self::load`], to host memory: destinations are host addresses, and
+    /// [`Feed::provide`] ignores its stream.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn load_host(
+        file: Arc<File>,
+        direct: Option<bool>,
+        in_file_offset: usize,
+        threads: usize,
+        spans: Vec<Span>,
+        strided_copies: Vec<Option<Vec<StridedCopy>>>,
+    ) -> Result<Self, LoaderError> {
+        let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
+        // no more slabs than the workers [`Self::start`] keeps
+        let slabs = threads.clamp(1, plan.file_chunks().len().max(1));
+        let pool = SlabPool::host(slabs, SLAB_SIZE);
+        Self::start(file, direct, threads, plan, Box::new(Host), pool)
+    }
+
+    /// Starts the workers of a load to `space`, which stage chunks in `pool`.
+    fn start(
+        file: Arc<File>,
+        direct: Option<bool>,
+        threads: usize,
+        plan: LoadPlan,
+        space: Box<dyn Scatter>,
+        pool: Arc<SlabPool>,
+    ) -> Result<Self, LoaderError> {
+        let memory = Memory::new(plan, space);
         let chunks = memory.chunks();
         // avoid spawning too many threads when not needed, up to chunks.len()
         let threads = threads.clamp(1, chunks.len().max(1));
-        let pool = cuda_api.with_device(device, |_| pinned_pool(cuda_api))?;
         let inner = Arc::new(LoaderInner {
-            source: DirectFile::new(file, direct, pool.aligned()),
+            source: FileHandle::new(file, direct, pool.aligned()),
             transfer: Plan::new(chunks),
             owners: (0..memory.spans()).map(|_| Mutex::new(None)).collect(),
             memory,
-            pool,
             released: Mutex::new(false),
-            api: cuda_api,
-            device,
             workers: Mutex::new(Vec::with_capacity(threads)),
         });
         let loader = Self { inner };
         for _ in 0..threads {
             let inner = loader.inner.clone();
+            // the workers hold the pool: its memory is freed once they exited
+            let pool = pool.clone();
             let spawned = std::thread::Builder::new().spawn(move || {
-                let _ = cuda_api.set_device(device);
-                transfer::work(&inner.transfer, &inner.source, &inner.memory, &inner.pool)
+                inner.memory.space().enter();
+                transfer::work(&inner.transfer, &inner.source, &inner.memory, &pool)
             });
             // on failure, dropping the loader stops and joins the workers already started
             loader.inner.workers.lock().unwrap().push(spawned?);

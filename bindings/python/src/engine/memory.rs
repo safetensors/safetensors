@@ -29,7 +29,7 @@ use std::{
 
 use super::{
     pool::Slab,
-    transfer::{Error, Fence, Sink, Source, Staged},
+    transfer::{Error, Fence, ReadAt, Sink, Source, Staged},
 };
 use safetensors::slice::StridedCopy;
 
@@ -168,7 +168,7 @@ impl LoadPlan {
     }
 
     /// The chunks' byte ranges in the file
-    fn file_chunks(&self) -> Box<[Range<u64>]> {
+    pub(super) fn file_chunks(&self) -> Box<[Range<u64>]> {
         let at = |n: usize| (self.in_file_offset + n) as u64;
         self.chunks.iter().map(|c| at(c.start)..at(c.end)).collect()
     }
@@ -300,6 +300,54 @@ pub trait Scatter: Send + Sync {
     fn allocation_end(&self, _addr: u64) -> Option<u64> {
         None
     }
+
+    /// A fence for the work queued so far on `stream` of this memory: its
+    /// allocator may hand out bytes that work still uses. `None` when there
+    /// is nothing to wait for.
+    fn queued(&self, _stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        Ok(None)
+    }
+
+    /// Prepares the calling thread to scatter.
+    fn enter(&self) {}
+
+    /// Reads a chunk straight to its destinations as `copies` say, sources being
+    /// offsets from `start` in `from`, if this memory takes reads: `false` when
+    /// the chunk has to be staged.
+    fn pull(
+        &self,
+        _from: &dyn ReadAt,
+        _start: u64,
+        _copies: &[StridedCopy],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+}
+
+impl<S: Scatter + ?Sized> Scatter for Box<S> {
+    fn scatter(
+        &self,
+        staged: Staged,
+        copies: &[StridedCopy],
+    ) -> Result<Option<Arc<dyn Fence>>, Error> {
+        (**self).scatter(staged, copies)
+    }
+
+    fn allocation_end(&self, addr: u64) -> Option<u64> {
+        (**self).allocation_end(addr)
+    }
+
+    fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        (**self).queued(stream)
+    }
+
+    fn enter(&self) {
+        (**self).enter()
+    }
+
+    fn pull(&self, from: &dyn ReadAt, start: u64, copies: &[StridedCopy]) -> Result<bool, Error> {
+        (**self).pull(from, start, copies)
+    }
 }
 
 /// How to copy out of the memory a [`Memory`]'s tensors are in (host, a
@@ -316,10 +364,9 @@ pub trait Gather: Send + Sync {
 }
 
 /// Host memory, copied by the worker
-#[cfg(all(test, target_os = "linux"))]
 pub struct Host;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl Gather for Host {
     unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
         for c in copies {
@@ -331,6 +378,43 @@ impl Gather for Host {
         Ok(())
     }
 }
+
+impl Scatter for Host {
+    fn scatter(
+        &self,
+        staged: Staged,
+        copies: &[StridedCopy],
+    ) -> Result<Option<Arc<dyn Fence>>, Error> {
+        let src = staged.bytes();
+        for c in copies {
+            for row in 0..c.height {
+                let from = &src[c.src + row * c.src_pitch..][..c.width];
+                let to = (c.dst + row * c.dst_pitch) as *mut u8;
+                // SAFETY: `Memory::provide` requires the address writable for its
+                // span's bytes, which the row is within
+                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to, c.width) };
+            }
+        }
+        Ok(None)
+    }
+
+    fn pull(&self, from: &dyn ReadAt, start: u64, copies: &[StridedCopy]) -> Result<bool, Error> {
+        // a read per row of a gather, or per small tensor, costs more than a copy
+        if copies.len() > MAX_READS || copies.iter().any(|c| c.height != 1) {
+            return Ok(false);
+        }
+        for c in copies {
+            // SAFETY: `Memory::provide` requires the address writable for its
+            // span's bytes, which `c` is within
+            let dst = unsafe { std::slice::from_raw_parts_mut(c.dst as *mut u8, c.width) };
+            from.read_at(start + c.src as u64, dst)?;
+        }
+        Ok(true)
+    }
+}
+
+/// The most reads [`Host`] makes for a chunk in place of staging it
+const MAX_READS: usize = 16;
 
 /// A chunk's copies once issued: their fence, `None` when they completed
 /// in [`Scatter::scatter`]
@@ -373,6 +457,10 @@ impl<S> Memory<S> {
             plan,
             space,
         }
+    }
+
+    pub fn space(&self) -> &S {
+        &self.space
     }
 
     /// How many spans the plan has
@@ -491,17 +579,41 @@ impl<S> Memory<S> {
     }
 }
 
-impl<S: Gather> Source for Memory<S> {
-    fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
-        let len = (file.end - file.start) as usize;
-        let spans = self.plan.spans_in(&file);
+impl<S: Scatter> Memory<S> {
+    /// The copies that land chunk `chunk`, whose spans have their destinations
+    fn copies(&self, chunk: usize) -> Result<Vec<StridedCopy>, Error> {
+        let mut copies = Vec::new();
+        self.plan.chunk_copies(
+            chunk,
+            |s| self.dest(s).addr,
+            |addr| self.space.allocation_end(addr),
+            |copy| {
+                copies.push(copy);
+                Ok::<_, Error>(())
+            },
+        )?;
+        Ok(copies)
+    }
+}
+
+impl<S: Gather> Memory<S> {
+    /// Copies the bytes of `file` its spans hold to `dst`, leaving the rest.
+    pub fn gather_into(&self, file: &Range<u64>, dst: &mut [u8]) -> Result<(), Error> {
+        let spans = self.plan.spans_in(file);
         self.wait_provided(spans.end)?;
         let copies: Vec<StridedCopy> = spans
-            .filter_map(|s| self.plan.copy_from(s, &file, self.dest(s).addr))
+            .filter_map(|s| self.plan.copy_from(s, file, self.dest(s).addr))
             .collect();
         // SAFETY: [`Memory::provide`] requires each address readable for its
         // span's bytes until the transfer returns, which each copy is within
-        unsafe { self.space.gather(&mut slab[..len], &copies)? };
+        unsafe { self.space.gather(dst, &copies) }
+    }
+}
+
+impl<S: Gather> Source for Memory<S> {
+    fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
+        let len = (file.end - file.start) as usize;
+        self.gather_into(&file, &mut slab[..len])?;
         Ok(Staged::new(slab, 0, file))
     }
 }
@@ -525,19 +637,18 @@ impl<S: Scatter> Sink for Memory<S> {
 
     fn drain(&self, staged: Staged) -> Result<(), Error> {
         let chunk = self.plan.chunk_at(staged.file());
-        let mut copies = Vec::new();
-        self.plan.chunk_copies(
-            chunk,
-            |s| self.dest(s).addr,
-            |addr| self.space.allocation_end(addr),
-            |copy| {
-                copies.push(copy);
-                Ok::<_, Error>(())
-            },
-        )?;
-        let fence = self.space.scatter(staged, &copies)?;
+        let fence = self.space.scatter(staged, &self.copies(chunk)?)?;
         let _ = self.landed[chunk].set(fence);
         Ok(())
+    }
+
+    fn pull(&self, file: &Range<u64>, from: &dyn ReadAt) -> Result<bool, Error> {
+        let chunk = self.plan.chunk_at(file);
+        let pulled = self.space.pull(from, file.start, &self.copies(chunk)?)?;
+        if pulled {
+            let _ = self.landed[chunk].set(None);
+        }
+        Ok(pulled)
     }
 
     fn stop(&self) {
@@ -560,7 +671,7 @@ mod tests {
     use super::{LoadPlan, Memory, Scatter, Span};
     #[cfg(target_os = "linux")]
     use crate::engine::file::{
-        DirectFile,
+        FileHandle,
         tests::{evict, random_file},
     };
     use crate::engine::{
@@ -568,7 +679,7 @@ mod tests {
         pool::SLAB_SIZE,
     };
     use crate::engine::{
-        pool::{Slab, tests::heap_pool},
+        pool::{Slab, SlabPool},
         transfer::{Error, Fence, Plan, Source, Staged, work},
     };
     use safetensors::Dtype;
@@ -915,7 +1026,7 @@ mod tests {
         let mut expected = slice_bytes(&data[offset..], &[64, 300], 2, &intervals);
         expected.extend_from_slice(&data[offset + tensor..]);
         for (direct, cold) in [(Some(true), true), (Some(false), false)] {
-            let source = DirectFile::new(file.clone(), direct, true);
+            let source = FileHandle::new(file.clone(), direct, true);
             if cold {
                 evict(&file);
             }
@@ -984,7 +1095,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0xAA; 29]);
         let memory = Memory::new(plan, Buffer { bytes, fail: false });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 7));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 7));
         let file = Bytes((0..60).collect());
         std::thread::scope(|s| {
             let worker = s.spawn(|| work(&transfer, &file, &memory, &pool));
@@ -1012,7 +1123,7 @@ mod tests {
         );
         let bytes = Mutex::new(vec![0; 40]);
         let memory = Memory::new(plan, Buffer { bytes, fail: true });
-        let (transfer, pool) = (Plan::new(memory.chunks()), heap_pool(2, 8));
+        let (transfer, pool) = (Plan::new(memory.chunks()), SlabPool::host(2, 8));
         let file = Bytes(vec![1; 40]);
         // SAFETY: an offset in the buffer, which `memory` holds
         unsafe { memory.provide([0].into_iter(), None) };
@@ -1040,7 +1151,7 @@ mod tests {
         let memory = Memory::new(plan, super::Host);
         // SAFETY: each tensor outlives `memory`
         unsafe { memory.provide(tensors.iter().map(|t| t.as_ptr() as u64), None) };
-        let pool = heap_pool(1, 16);
+        let pool = SlabPool::host(1, 16);
         for window in [0..12, 0..3, 3..9, 5..6, 11..12] {
             let staged = memory
                 .fill(window.clone(), pool.acquire().unwrap())
