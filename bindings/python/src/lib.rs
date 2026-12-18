@@ -2994,7 +2994,15 @@ impl PySafeSlice {
                 let torch = get_module(py, &TORCH_MODULE)?;
                 let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
                 let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
-                let kwargs = [(intern!(py, "dtype"), torch_uint8)].into_py_dict(py)?;
+                // on the CPU, whatever torch's default device: the mapping is host memory
+                let kwargs = [
+                    (intern!(py, "dtype"), torch_uint8),
+                    (
+                        intern!(py, "device"),
+                        intern!(py, "cpu").clone().into_any().unbind(),
+                    ),
+                ]
+                .into_py_dict(py)?;
                 let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                 let shape = self.info.shape.to_vec();
                 let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
@@ -3489,6 +3497,10 @@ fn create_tensor<'a>(
             let shape: Py<PyAny> = shape.clone().into_pyobject(py)?.into();
             let args = (shape,);
             let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+            if library == Framework::Pytorch {
+                // not on torch's default device
+                kwargs.set_item(intern!(py, "device"), intern!(py, "cpu"))?;
+            }
             module.call_method("zeros", args, Some(&kwargs))?
         } else {
             // let frombuffer = module.getattr(intern!(py, "frombuffer"))?;
