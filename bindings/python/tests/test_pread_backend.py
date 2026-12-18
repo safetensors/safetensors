@@ -182,6 +182,30 @@ class PreadBackendTests(unittest.TestCase):
             t = load_file_pt(path, backend="pread")["t"]
             self.assertEqual(t.untyped_storage().resizable(), parallel)
 
+    @unittest.skipIf(
+        sys.platform not in ("linux", "darwin") or sys.byteorder == "big",
+        "reads in parallel on Linux and macOS",
+    )
+    def test_load_file_parallel_read_honors_cpu_device(self):
+        path = os.path.join(self.tempdir.name, "large.safetensors")
+        expected = torch.zeros(2 * MIB + 1, dtype=torch.uint8)
+        save_file({"t": expected}, path)
+
+        # Check the destination before a parallel read can write to a meta tensor.
+        data_ptr = torch.Tensor.data_ptr
+
+        def cpu_data_ptr(tensor):
+            self.assertEqual(tensor.device.type, "cpu")
+            return data_ptr(tensor)
+
+        with (
+            torch.device("meta"),
+            mock.patch.object(torch.Tensor, "data_ptr", cpu_data_ptr),
+        ):
+            t = load_file_pt(path, device="cpu", backend="pread")["t"]
+        self.assertEqual(t.device.type, "cpu")
+        self.assertTrue(torch.equal(t, expected))
+
     def test_get_slice(self):
         with safe_open(self.path, framework="pt", device="cpu", backend="pread") as f:
             slice_obj = f.get_slice("fp32_2d")
