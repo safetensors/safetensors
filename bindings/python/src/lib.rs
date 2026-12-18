@@ -320,7 +320,13 @@ fn write_tensors(
     direct: Option<bool>,
 ) -> Result<safetensors::tensor::FileLayout, String> {
     let layout = safetensors::tensor::file_layout(
-        tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
+        tensor_dict.iter().map(|(k, v)| {
+            let spec = safetensors::tensor::TensorSpec {
+                dtype: v.get().dtype,
+                shape: v.get().shape.clone(),
+            };
+            (k.as_str(), spec)
+        }),
         metadata,
     )
     .map_err(|e| e.to_string())?;
