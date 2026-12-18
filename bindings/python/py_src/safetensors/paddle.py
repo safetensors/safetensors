@@ -44,9 +44,7 @@ def save(
     ```
     """
     keep_references_alive = []
-    serialized = serialize(_flatten(tensors, keep_references_alive), metadata=metadata)
-    result = bytes(serialized)
-    return result
+    return serialize(_flatten(tensors, keep_references_alive), metadata=metadata)
 
 
 def save_file(

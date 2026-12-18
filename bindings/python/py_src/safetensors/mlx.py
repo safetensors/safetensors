@@ -42,7 +42,7 @@ def save(
     byte_data = save(tensors)
     ```
     """
-    return bytes(serialize(_flatten(tensors), metadata=metadata))
+    return serialize(_flatten(tensors), metadata=metadata)
 
 
 def save_file(
