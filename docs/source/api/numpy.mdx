@@ -1,5 +1,7 @@
 # Numpy API
 
+To read an FP8 tensor with `safetensors.numpy.load_file` or `safe_open(..., framework="np")`, first import a NumPy extension that registers the file's FP8 dtype, such as `ml_dtypes`.
+
 [[autodoc]] safetensors.numpy.load_file
 [[autodoc]] safetensors.numpy.load
 [[autodoc]] safetensors.numpy.save_file

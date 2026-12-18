@@ -3597,6 +3597,14 @@ fn get_pydtype(
     use Framework::{Mlx, Paddle, Pytorch};
     let py = module.py();
     let unknown = || SafetensorError::new_err(format!("Dtype not understood: {dtype}"));
+    // NumPy extensions register dtype names without adding attributes to numpy.
+    let registered_dtype = |name: &str| {
+        match framework {
+            Mlx | Pytorch | Paddle => module.getattr(name),
+            _ => module.call_method1(intern!(py, "dtype"), (name,)),
+        }
+        .map(PyBound::unbind)
+    };
     let name = match (dtype, framework) {
         (Dtype::BOOL, Mlx) => "bool_",
         (Dtype::BOOL, Pytorch | Paddle) => "bool",
@@ -3606,12 +3614,7 @@ fn get_pydtype(
                 .getattr(intern!(py, "bool"))?
                 .unbind());
         }
-        (Dtype::BF16, Mlx | Pytorch | Paddle) => "bfloat16",
-        // numpy has it once `ml_dtypes` is imported
-        (Dtype::BF16, _) => {
-            let dtype = module.getattr(intern!(py, "dtype"))?;
-            return Ok(dtype.call1(("bfloat16",))?.unbind());
-        }
+        (Dtype::BF16, _) => return registered_dtype("bfloat16"),
         // MLX has no 64-bit floats on the GPU and turns them into 32-bit ones
         (Dtype::F64, Mlx) => return Err(unknown()),
         (Dtype::F64, _) => "float64",
@@ -3628,11 +3631,11 @@ fn get_pydtype(
         (Dtype::C64, _) => "complex64",
         // MLX has no float narrower than 16 bits
         (_, Mlx) => return Err(unknown()),
-        (Dtype::F8_E4M3, _) => "float8_e4m3fn",
-        (Dtype::F8_E4M3FNUZ, _) => "float8_e4m3fnuz",
-        (Dtype::F8_E5M2, _) => "float8_e5m2",
-        (Dtype::F8_E5M2FNUZ, _) => "float8_e5m2fnuz",
-        (Dtype::F8_E8M0, _) => "float8_e8m0fnu",
+        (Dtype::F8_E4M3, _) => return registered_dtype("float8_e4m3fn"),
+        (Dtype::F8_E4M3FNUZ, _) => return registered_dtype("float8_e4m3fnuz"),
+        (Dtype::F8_E5M2, _) => return registered_dtype("float8_e5m2"),
+        (Dtype::F8_E5M2FNUZ, _) => return registered_dtype("float8_e5m2fnuz"),
+        (Dtype::F8_E8M0, _) => return registered_dtype("float8_e8m0fnu"),
         (Dtype::F4, _) => "float4_e2m1fn_x2",
         _ => return Err(unknown()),
     };

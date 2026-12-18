@@ -226,6 +226,10 @@ class TestCase(unittest.TestCase):
             "bool": np.arange(11) % 3 == 0,
             "large": np.arange(5 << 20, dtype=np.float64),
         }
+        if importlib.util.find_spec("ml_dtypes") is not None:
+            import ml_dtypes
+
+            tensors["fp8"] = np.arange(8, dtype=np.uint8).view(ml_dtypes.float8_e4m3fn)
         with tempfile.TemporaryDirectory() as dir:
             path = os.path.join(dir, "out.safetensors")
             save_file(tensors, path)
@@ -542,23 +546,30 @@ class ReadmeTestCase(unittest.TestCase):
             )
 
     def test_numpy_slice_negative_bounds(self):
-        A = np.random.rand(10, 5)
+        tensors = {"a": np.random.rand(10, 5)}
+        if importlib.util.find_spec("ml_dtypes") is not None:
+            import ml_dtypes
+
+            tensors["fp8"] = tensors["a"].astype(ml_dtypes.float8_e4m3fn)
         filename = f"./slice_neg_{threading.get_ident()}.safetensors"
-        save_file({"a": A}, filename)
+        save_file(tensors, filename)
 
         with safe_open(filename, framework="np", device="cpu") as f:
-            slice_ = f.get_slice("a")
-            for index in [
-                np.s_[-3:],
-                np.s_[:-1],
-                np.s_[-4:-2],
-                np.s_[:, -2:],
-                np.s_[2:, :-3],
-                np.s_[-20:],
-                np.s_[:-20],
-                np.s_[-2:-5],
-                np.s_[-1, -3:],
-            ]:
-                tensor = slice_[index]
-                self.assertEqual(tensor.shape, A[index].shape, index)
-                self.assertTrue(np.array_equal(tensor, A[index]), index)
+            for key, A in tensors.items():
+                slice_ = f.get_slice(key)
+                for index in [
+                    np.s_[-3:],
+                    np.s_[:-1],
+                    np.s_[-4:-2],
+                    np.s_[:, -2:],
+                    np.s_[2:, :-3],
+                    np.s_[-20:],
+                    np.s_[:-20],
+                    np.s_[-2:-5],
+                    np.s_[-1, -3:],
+                ]:
+                    tensor = slice_[index]
+                    self.assertEqual(
+                        (tensor.shape, tensor.dtype), (A[index].shape, A.dtype), index
+                    )
+                    self.assertTrue(np.array_equal(tensor, A[index]), index)
