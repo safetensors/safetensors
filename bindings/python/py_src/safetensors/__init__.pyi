@@ -399,9 +399,12 @@ class safe_open:
         Equivalent to iterating `offset_keys()` and calling `get_tensor` on
         each, but specific `framework` + `device` combinations take an internal
         fast path. On a CUDA device with PyTorch, and on Apple-silicon MPS with
-        torch 2.9 or later, it loads through `prefetch`. On the CPU with PyTorch
-        and the `"pread"` backend, or with numpy and either backend, on Linux and
-        macOS, it reads a file larger than 2 MiB in parallel. So it does with MLX on macOS.
+        torch 2.9 or later, it loads through `prefetch`. A file larger than 2 MiB is
+        read in parallel:
+
+        - with PyTorch on the CPU and the `"pread"` backend, on Linux and macOS
+        - with numpy, on Linux and macOS
+        - with MLX, on macOS
 
         Returns:
             (`Dict[str, Tensor]`):
