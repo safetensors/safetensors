@@ -1,5 +1,7 @@
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -52,6 +54,14 @@ class NoSharedModel(torch.nn.Module):
         super().__init__()
         self.a = torch.nn.Linear(100, 100)
         self.b = torch.nn.Linear(100, 100)
+
+
+class TransposedSharedModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = torch.nn.Linear(6, 4, bias=False)
+        self.decoder = torch.nn.Linear(4, 6, bias=False)
+        self.decoder.weight = torch.nn.Parameter(self.encoder.weight.T)
 
 
 class TorchModelTestCase(unittest.TestCase):
@@ -129,6 +139,21 @@ class TorchModelTestCase(unittest.TestCase):
         # Jump 3 times 8 bytes (the stride of B)
         # Then add the size of the datapoint 4 bytes
         self.assertEqual(end - start, 8 * 3 + 2)
+
+        # Transposed (non-contiguous) tensor
+        base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+        transposed = base.T
+        self.assertEqual(_end_ptr(transposed) - transposed.data_ptr(), 24 * 4)
+
+        # Narrow transposed slice
+        narrow = transposed[:, :2]
+        self.assertEqual(_end_ptr(narrow) - narrow.data_ptr(), (5 * 1 + 1 * 6 + 1) * 4)
+
+        # 0-d scalar and empty tensor
+        scalar = torch.tensor(1.0, dtype=torch.float32)
+        self.assertEqual(_end_ptr(scalar) - scalar.data_ptr(), 4)
+        empty = torch.empty((0, 4), dtype=torch.float32)
+        self.assertEqual(_end_ptr(empty), empty.data_ptr())
 
     def test_remove_duplicate_names(self):
         A = torch.zeros((3, 3))
@@ -294,3 +319,30 @@ class TorchModelTestCase(unittest.TestCase):
             """Unexpected key(s) in state_dict: "b.bias", "b.weight""",
             str(ctx.exception),
         )
+
+    def test_transposed_shared_weights_roundtrip(self):
+        model = TransposedSharedModel()
+        with torch.no_grad():
+            model.encoder.weight.copy_(
+                torch.arange(24, dtype=torch.float32).reshape(4, 6)
+            )
+
+        self.assertEqual(
+            _find_shared_tensors(model.state_dict()),
+            [{"decoder.weight", "encoder.weight"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "transposed_shared.safetensors"
+            save_model(model, str(path))
+
+            model2 = TransposedSharedModel()
+            with torch.no_grad():
+                model2.encoder.weight.zero_()
+            load_model(model2, str(path))
+
+            torch.testing.assert_close(model2.encoder.weight, model.encoder.weight)
+            torch.testing.assert_close(model2.decoder.weight, model.decoder.weight)
+            self.assertEqual(
+                model2.encoder.weight.data_ptr(), model2.decoder.weight.data_ptr()
+            )
