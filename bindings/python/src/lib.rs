@@ -2406,11 +2406,10 @@ impl Open {
     #[cfg(all(unix, target_endian = "little"))]
     fn get_tensors_read_cpu(&self) -> PyResult<Option<Py<PyDict>>> {
         Python::attach(|py| {
-            // MLX has no uninitialized array
-            let (module, new) = match self.framework {
-                Framework::Pytorch => (get_module(py, &TORCH_MODULE)?.clone(), "empty"),
-                Framework::Mlx => (PyModule::import(py, intern!(py, "mlx.core"))?, "zeros"),
-                _ => (get_module(py, &NUMPY_MODULE)?.clone(), "empty"),
+            let module = match self.framework {
+                Framework::Pytorch => get_module(py, &TORCH_MODULE)?.clone(),
+                Framework::Mlx => PyModule::import(py, intern!(py, "mlx.core"))?,
+                _ => get_module(py, &NUMPY_MODULE)?.clone(),
             };
             let mut infos = Vec::new();
             for name in self.metadata.offset_keys() {
@@ -2423,66 +2422,30 @@ impl Open {
                 }
             }
             let dict = PyDict::new(py);
-            let mut arrays = Vec::with_capacity(infos.len());
-            for (name, info, dtype) in infos {
-                let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
-                if self.framework == Framework::Mlx {
-                    // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
-                    kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
-                }
-                let shape = info.shape.clone();
-                let tensor = module.call_method(new, (shape,), Some(&kwargs))?;
-                dict.set_item(name, &tensor)?;
-                arrays.push((info.data_offsets, tensor));
+            for (name, info, dtype) in &infos {
+                let array = host_array(&module, &self.framework, dtype, info.shape.clone())?;
+                dict.set_item(name, array)?;
             }
             if self.framework == Framework::Mlx {
                 // MLX arrays are lazy: one evaluation allocates them all
                 module.call_method1(intern!(py, "eval"), (dict.values(),))?;
             }
-            let mut tensors = Vec::with_capacity(arrays.len());
-            // the buffers the MLX arrays export, held while the file is read into them
-            let mut buffers = Vec::new();
-            for ((start, end), tensor) in arrays {
-                let (ptr, nbytes): (u64, usize) = match self.framework {
-                    // an empty array has nothing to read, and its buffer does not cast to bytes
-                    Framework::Mlx if start == end => (0, 0),
-                    Framework::Mlx => {
-                        let buffer = mlx_bytes(&tensor)?;
-                        if buffer.readonly() {
-                            return Ok(None);
-                        }
-                        let at = (buffer.buf_ptr() as u64, buffer.len_bytes());
-                        buffers.push(buffer);
-                        at
-                    }
-                    Framework::Pytorch => (
-                        tensor.call_method0(intern!(py, "data_ptr"))?.extract()?,
-                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
-                    ),
-                    _ => (
-                        tensor
-                            .getattr(intern!(py, "__array_interface__"))?
-                            .get_item(intern!(py, "data"))?
-                            .get_item(0)?
-                            .extract()?,
-                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
-                    ),
-                };
+            let mut tensors = Vec::with_capacity(infos.len());
+            for ((_, info, _), array) in infos.iter().zip(dict.values()) {
+                let (start, end) = info.data_offsets;
+                let (addr, nbytes) = host_bytes(&self.framework, &array)?;
                 if nbytes != end - start {
                     return Ok(None);
                 }
-                tensors.push((start..end, ptr));
+                tensors.push((start..end, addr));
             }
             let file = self.file.clone();
             // SAFETY: each address holds its range's bytes in an array just
-            // allocated, which `dict` keeps alive and only this call accesses. A
-            // torch or numpy array owns that memory; an evaluated MLX array
-            // exports it as a writable buffer, held in `buffers` during the read.
-            let read = py.detach(|| unsafe {
+            // allocated, which `dict` keeps alive and only this call accesses
+            py.detach(|| unsafe {
                 crate::engine::read(file, self.offset, &tensors, CPU_READ_THREADS)
-            });
-            drop(buffers);
-            read.map_err(|e| {
+            })
+            .map_err(|e| {
                 SafetensorError::new_err(format!("Could not read tensors from file: {e}"))
             })?;
             Ok(Some(dict.into()))
@@ -3681,66 +3644,88 @@ fn host_empty(
     meta: &SpanMeta,
     size: usize,
 ) -> PyResult<(u64, Py<PyAny>)> {
-    let py = module.py();
-    let kwargs = [(intern!(py, "dtype"), &meta.dtype)].into_py_dict(py)?;
-    let shape = (meta.storage_shape.clone(),);
-    let mlx = matches!(place, Place::Mlx);
-    if mlx {
-        // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
-        kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
-    }
-    // MLX has no uninitialized array
-    let new = match mlx {
-        true => intern!(py, "zeros"),
-        false => intern!(py, "empty"),
+    let framework = match place {
+        Place::Mlx => Framework::Mlx,
+        _ => Framework::Numpy,
     };
-    let array = module.call_method(new, shape, Some(&kwargs))?;
-    let nbytes: usize = array.getattr(intern!(py, "nbytes"))?.extract()?;
+    let array = host_array(module, &framework, &meta.dtype, meta.storage_shape.clone())?;
+    let nbytes: usize = array.getattr(intern!(module.py(), "nbytes"))?.extract()?;
     if nbytes != size {
         return Err(SafetensorError::new_err(format!(
             "allocated {nbytes} bytes for {size} bytes of data"
         )));
     }
-    if mlx {
-        return Ok((0, array.unbind()));
-    }
-    let addr = array
-        .getattr(intern!(py, "__array_interface__"))?
-        .get_item(intern!(py, "data"))?
-        .get_item(0)?
-        .extract()?;
+    let addr = match framework {
+        Framework::Mlx => 0,
+        _ => host_bytes(&framework, &array)?.0,
+    };
     Ok((addr, array.unbind()))
 }
 
 /// Evaluates the MLX arrays of `dsts`, which allocates them, and stores the
-/// address of each array's bytes. The address stays valid as long as the array
-/// lives: an evaluated array exports its own memory, so the buffer itself does
-/// not have to be kept.
+/// address of each array's bytes.
 fn mlx_addresses(mlx: &PyBound<'_, PyModule>, dsts: &mut [(u64, Py<PyAny>)]) -> PyResult<()> {
     let py = mlx.py();
     let arrays = PyList::new(py, dsts.iter().map(|(_, array)| array))?;
     mlx.call_method1(intern!(py, "eval"), (arrays,))?;
     for (addr, array) in dsts {
-        let array = array.bind(py);
-        // an empty array has nothing to read, and its buffer does not cast to bytes
-        if array.getattr(intern!(py, "size"))?.extract::<usize>()? > 0 {
-            let buffer = mlx_bytes(array)?;
-            if buffer.readonly() {
-                return Err(SafetensorError::new_err("MLX exports a read-only array"));
-            }
-            *addr = buffer.buf_ptr() as u64;
-        }
+        *addr = host_bytes(&Framework::Mlx, array.bind(py))?.0;
     }
     Ok(())
 }
 
-/// The bytes of an evaluated MLX array, as a buffer. It goes through a
-/// `memoryview` cast to bytes: pyo3 takes neither the buffer a scalar exports
-/// nor the format of a `bfloat16` array.
-fn mlx_bytes(array: &PyBound<'_, PyAny>) -> PyResult<PyUntypedBuffer> {
-    let view = pyo3::types::PyMemoryView::from(array)?
-        .call_method1(intern!(array.py(), "cast"), ("B",))?;
-    PyUntypedBuffer::get(&view)
+/// A new array of `framework` in host memory, of `dtype` and `shape`: a torch
+/// tensor on the CPU, a numpy array or an MLX one. It is uninitialized, except
+/// with MLX, whose array is lazy: evaluating it allocates it.
+fn host_array<'py>(
+    module: &PyBound<'py, PyModule>,
+    framework: &Framework,
+    dtype: &Py<PyAny>,
+    shape: Vec<usize>,
+) -> PyResult<PyBound<'py, PyAny>> {
+    let py = module.py();
+    let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+    let new = match framework {
+        Framework::Mlx => {
+            // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
+            kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
+            // MLX has no uninitialized array
+            intern!(py, "zeros")
+        }
+        _ => intern!(py, "empty"),
+    };
+    module.call_method(new, (shape,), Some(&kwargs))
+}
+
+/// The address and size of the bytes of `array`, one [`host_array`] made, and
+/// evaluated if it is an MLX one. They hold as long as the array lives: it owns
+/// that memory, and the buffer an MLX array exports it through need not be kept.
+fn host_bytes(framework: &Framework, array: &PyBound<'_, PyAny>) -> PyResult<(u64, usize)> {
+    let py = array.py();
+    let addr = match framework {
+        Framework::Mlx => {
+            // an empty array has nothing to read, and its buffer does not cast to bytes
+            if array.getattr(intern!(py, "size"))?.extract::<usize>()? == 0 {
+                return Ok((0, 0));
+            }
+            // as bytes: pyo3 takes neither the buffer a scalar exports nor the
+            // format of a `bfloat16` array
+            let view = pyo3::types::PyMemoryView::from(array)?
+                .call_method1(intern!(py, "cast"), ("B",))?;
+            let buffer = PyUntypedBuffer::get(&view)?;
+            if buffer.readonly() {
+                return Err(SafetensorError::new_err("MLX exports a read-only array"));
+            }
+            return Ok((buffer.buf_ptr() as u64, buffer.len_bytes()));
+        }
+        Framework::Pytorch => array.call_method0(intern!(py, "data_ptr"))?.extract()?,
+        _ => array
+            .getattr(intern!(py, "__array_interface__"))?
+            .get_item(intern!(py, "data"))?
+            .get_item(0)?
+            .extract()?,
+    };
+    Ok((addr, array.getattr(intern!(py, "nbytes"))?.extract()?))
 }
 
 /// The dtype object of `framework` for `dtype`, found in `module`, that
