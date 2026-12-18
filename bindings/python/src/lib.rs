@@ -2277,10 +2277,10 @@ impl Open {
     ///
     /// Default behavior is a sequential loop over `get_tensor`. Pytorch loads
     /// through [`Open::prefetch`] on a CUDA device when a CUDA runtime is loaded,
-    /// and on MPS when torch takes Metal buffers and the file's dtypes. Pytorch
-    /// on the CPU with the `pread` backend, and numpy with either backend, on Linux
-    /// and macOS read a file larger than [`PARALLEL_READ_MIN`] in parallel, see
-    /// [`Self::get_tensors_read_cpu`].
+    /// and on MPS when torch takes Metal buffers and the file's dtypes.
+    /// [`Self::get_tensors_read_cpu`] reads a file larger than
+    /// [`PARALLEL_READ_MIN`] in parallel: for Pytorch on the CPU with the `pread`
+    /// backend and for numpy, on Linux and macOS; for MLX, on macOS.
     pub fn get_tensors(&self) -> PyResult<Py<PyDict>> {
         #[cfg(all(unix, target_endian = "little"))]
         if self.device == Device::Cpu && self.metadata.data_len() > PARALLEL_READ_MIN {
@@ -2288,6 +2288,8 @@ impl Open {
                 // the mmap backend hands out views of the mapping
                 Framework::Pytorch => matches!(self.storage.as_ref(), Storage::Pread(_)),
                 Framework::Numpy => true,
+                // only on macOS is an MLX array always in host memory
+                Framework::Mlx => cfg!(target_os = "macos"),
                 _ => false,
             };
             if parallel && let Some(tensors) = self.get_tensors_read_cpu()? {
@@ -2329,51 +2331,88 @@ impl Open {
         })
     }
 
-    /// Allocates every tensor with torch or numpy, then reads the file into them
+    /// Allocates every tensor with the framework, then reads the file into them
     /// in parallel. `None` when a dtype needs the per-tensor path: `F4`, or one
     /// the framework lacks.
     #[cfg(all(unix, target_endian = "little"))]
     fn get_tensors_read_cpu(&self) -> PyResult<Option<Py<PyDict>>> {
         Python::attach(|py| {
-            let numpy = self.framework != Framework::Pytorch;
-            let module = match numpy {
-                true => get_module(py, &NUMPY_MODULE)?,
-                false => get_module(py, &TORCH_MODULE)?,
+            // MLX has no uninitialized array
+            let (module, new) = match self.framework {
+                Framework::Pytorch => (get_module(py, &TORCH_MODULE)?.clone(), "empty"),
+                Framework::Mlx => (PyModule::import(py, intern!(py, "mlx.core"))?, "zeros"),
+                _ => (get_module(py, &NUMPY_MODULE)?.clone(), "empty"),
             };
             let mut infos = Vec::new();
             for name in self.metadata.offset_keys() {
                 let info = self.metadata.info(&name).ok_or_else(|| {
                     SafetensorError::new_err(format!("File does not contain tensor {name}"))
                 })?;
-                match get_pydtype(module, info.dtype, &self.framework) {
+                match get_pydtype(&module, info.dtype, &self.framework) {
                     Ok(dtype) if info.dtype != Dtype::F4 => infos.push((name, info, dtype)),
                     _ => return Ok(None),
                 }
             }
             let dict = PyDict::new(py);
-            let mut tensors = Vec::with_capacity(infos.len());
+            let mut arrays = Vec::with_capacity(infos.len());
             for (name, info, dtype) in infos {
                 let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+                if self.framework == Framework::Mlx {
+                    // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
+                    kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
+                }
                 let shape = info.shape.clone();
-                let tensor = module.call_method(intern!(py, "empty"), (shape,), Some(&kwargs))?;
-                let (start, end) = info.data_offsets;
-                let ptr: u64 = match numpy {
-                    true => tensor
-                        .getattr(intern!(py, "__array_interface__"))?
-                        .get_item(intern!(py, "data"))?
-                        .get_item(0)?
-                        .extract()?,
-                    false => tensor.call_method0(intern!(py, "data_ptr"))?.extract()?,
+                let tensor = module.call_method(new, (shape,), Some(&kwargs))?;
+                dict.set_item(name, &tensor)?;
+                arrays.push((info.data_offsets, tensor));
+            }
+            if self.framework == Framework::Mlx {
+                // MLX arrays are lazy: one evaluation allocates them all
+                module.call_method1(intern!(py, "eval"), (dict.values(),))?;
+            }
+            let mut tensors = Vec::with_capacity(arrays.len());
+            // the buffers the MLX arrays export, held while the file is read into them
+            let mut buffers = Vec::new();
+            for ((start, end), tensor) in arrays {
+                let (ptr, nbytes): (u64, usize) = match self.framework {
+                    // an empty array has nothing to read, and its buffer does not cast to bytes
+                    Framework::Mlx if start == end => (0, 0),
+                    Framework::Mlx => {
+                        let buffer = mlx_bytes(&tensor)?;
+                        if buffer.readonly() {
+                            return Ok(None);
+                        }
+                        let at = (buffer.buf_ptr() as u64, buffer.len_bytes());
+                        buffers.push(buffer);
+                        at
+                    }
+                    Framework::Pytorch => (
+                        tensor.call_method0(intern!(py, "data_ptr"))?.extract()?,
+                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
+                    ),
+                    _ => (
+                        tensor
+                            .getattr(intern!(py, "__array_interface__"))?
+                            .get_item(intern!(py, "data"))?
+                            .get_item(0)?
+                            .extract()?,
+                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
+                    ),
                 };
+                if nbytes != end - start {
+                    return Ok(None);
+                }
                 tensors.push((start..end, ptr));
-                dict.set_item(name, tensor)?;
             }
             let file = self.file.clone();
-            // SAFETY: each address is a tensor just allocated with its range's
-            // bytes, which `dict` keeps alive and only this call accesses
+            // SAFETY: each address holds its range's bytes in an array just
+            // allocated, which `dict` keeps alive and only this call accesses. A
+            // torch or numpy array owns that memory; an evaluated MLX array
+            // exports it as a writable buffer, held in `buffers` during the read.
             let read = py.detach(|| unsafe {
                 crate::engine::read(file, self.offset, &tensors, CPU_READ_THREADS)
             });
+            drop(buffers);
             read.map_err(|e| {
                 SafetensorError::new_err(format!("Could not read tensors from file: {e}"))
             })?;
@@ -2655,9 +2694,12 @@ impl safe_open {
     ///
     /// Equivalent to iterating `offset_keys()` and calling `get_tensor` on
     /// each. On a CUDA device with PyTorch, and on Apple-silicon MPS with torch
-    /// 2.9 or later, it loads through `prefetch`. On the CPU with PyTorch
-    /// and the `"pread"` backend, or with numpy and either backend, on Linux and
-    /// macOS, it reads a file larger than 2 MiB in parallel.
+    /// 2.9 or later, it loads through `prefetch`. A file larger than 2 MiB is
+    /// read in parallel:
+    ///
+    /// - with PyTorch on the CPU and the `"pread"` backend, on Linux and macOS
+    /// - with numpy, on Linux and macOS
+    /// - with MLX, on macOS
     ///
     /// Returns:
     ///     (`Dict[str, Tensor]`):
@@ -3535,6 +3577,16 @@ fn create_tensor<'a>(
     })
 }
 
+/// The bytes of an evaluated MLX array, as a buffer. It goes through a
+/// `memoryview` cast to bytes: pyo3 takes neither the buffer a scalar exports
+/// nor the format of a `bfloat16` array.
+#[cfg(all(unix, target_endian = "little"))]
+fn mlx_bytes(array: &PyBound<'_, PyAny>) -> PyResult<PyUntypedBuffer> {
+    let view = pyo3::types::PyMemoryView::from(array)?
+        .call_method1(intern!(array.py(), "cast"), ("B",))?;
+    PyUntypedBuffer::get(&view)
+}
+
 /// The dtype object of `framework` for `dtype`, found in `module`, that
 /// framework's module: numpy's for the frameworks handed numpy arrays.
 fn get_pydtype(
@@ -3542,10 +3594,11 @@ fn get_pydtype(
     dtype: Dtype,
     framework: &Framework,
 ) -> PyResult<Py<PyAny>> {
-    use Framework::{Paddle, Pytorch};
+    use Framework::{Mlx, Paddle, Pytorch};
     let py = module.py();
     let unknown = || SafetensorError::new_err(format!("Dtype not understood: {dtype}"));
     let name = match (dtype, framework) {
+        (Dtype::BOOL, Mlx) => "bool_",
         (Dtype::BOOL, Pytorch | Paddle) => "bool",
         (Dtype::BOOL, _) => {
             return Ok(py
@@ -3553,12 +3606,14 @@ fn get_pydtype(
                 .getattr(intern!(py, "bool"))?
                 .unbind());
         }
-        (Dtype::BF16, Pytorch | Paddle) => "bfloat16",
+        (Dtype::BF16, Mlx | Pytorch | Paddle) => "bfloat16",
         // numpy has it once `ml_dtypes` is imported
         (Dtype::BF16, _) => {
             let dtype = module.getattr(intern!(py, "dtype"))?;
             return Ok(dtype.call1(("bfloat16",))?.unbind());
         }
+        // MLX has no 64-bit floats on the GPU and turns them into 32-bit ones
+        (Dtype::F64, Mlx) => return Err(unknown()),
         (Dtype::F64, _) => "float64",
         (Dtype::F32, _) => "float32",
         (Dtype::F16, _) => "float16",
@@ -3571,6 +3626,8 @@ fn get_pydtype(
         (Dtype::U8, _) => "uint8",
         (Dtype::I8, _) => "int8",
         (Dtype::C64, _) => "complex64",
+        // MLX has no float narrower than 16 bits
+        (_, Mlx) => return Err(unknown()),
         (Dtype::F8_E4M3, _) => "float8_e4m3fn",
         (Dtype::F8_E4M3FNUZ, _) => "float8_e4m3fnuz",
         (Dtype::F8_E5M2, _) => "float8_e5m2",
