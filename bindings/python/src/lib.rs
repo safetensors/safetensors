@@ -2360,6 +2360,9 @@ impl Open {
                 if self.framework == Framework::Mlx {
                     // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
                     kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
+                } else if self.framework == Framework::Pytorch {
+                    // The parallel reader needs host memory regardless of torch's default device.
+                    kwargs.set_item(intern!(py, "device"), intern!(py, "cpu"))?;
                 }
                 let shape = info.shape.clone();
                 let tensor = module.call_method(new, (shape,), Some(&kwargs))?;
