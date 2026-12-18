@@ -183,12 +183,33 @@ def _flatten(tensors: Dict[str, mx.array]) -> Dict[str, TensorSpec]:
     return flattened
 
 
+# the dtypes MLX has, by their name in a file. Not float64: numpy reads it and
+# MLX converts it to float32
+_FILE_DTYPES = {
+    "BOOL": mx.bool_,
+    "U8": mx.uint8,
+    "U16": mx.uint16,
+    "U32": mx.uint32,
+    "U64": mx.uint64,
+    "I8": mx.int8,
+    "I16": mx.int16,
+    "I32": mx.int32,
+    "I64": mx.int64,
+    "F16": mx.float16,
+    "BF16": mx.bfloat16,
+    "F32": mx.float32,
+    "C64": mx.complex64,
+}
+
+
 def _view2mx(safeview) -> Dict[str, mx.array]:
     result = {}
     for k, v in safeview:
-        bf16 = v["dtype"] == "BF16"
-        if bf16:
-            v = {**v, "dtype": "U16"}
-        array = mx.array(numpy._view2np([(k, v)])[k])
-        result[k] = array.view(mx.bfloat16) if bf16 else array
+        dtype = _FILE_DTYPES.get(v["dtype"])
+        if dtype is None:
+            result[k] = mx.array(numpy._view2np([(k, v)])[k])
+        elif 0 in v["shape"]:
+            result[k] = mx.zeros(v["shape"], dtype=dtype)
+        else:
+            result[k] = mx.array(v["data"]).view(dtype).reshape(v["shape"])
     return result
