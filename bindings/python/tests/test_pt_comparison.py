@@ -18,6 +18,15 @@ except Exception:
 
 
 class TorchTestCase(unittest.TestCase):
+    def test_contiguous_singleton_with_non_unit_stride(self):
+        tensor = torch.arange(4, dtype=torch.float32)[1::4]
+        self.assertTrue(tensor.is_contiguous())
+        self.assertEqual(tensor.stride(), (4,))
+
+        loaded = load(save({"test": tensor}))["test"]
+
+        torch.testing.assert_close(loaded, tensor)
+
     def test_serialization(self):
         data = torch.zeros((2, 2), dtype=torch.int32)
         out = save({"test": data})

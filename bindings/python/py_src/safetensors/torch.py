@@ -485,7 +485,11 @@ def _to_ndarray(tensor: torch.Tensor):
         # Moving tensor to cpu before saving
         tensor = tensor.to("cpu")
     tensor = tensor.detach().resolve_conj().resolve_neg()
-    data = tensor.reshape(-1).view(torch.uint8).numpy()
+    flat = tensor.reshape(-1)
+    # PyTorch considers singleton dimensions contiguous even with non-unit strides.
+    if flat.stride(0) != 1:
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    data = flat.view(torch.uint8).numpy()
     if sys.byteorder == "big":
         import numpy as np
 
