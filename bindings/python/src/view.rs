@@ -93,6 +93,8 @@ pub fn prepare(tensor_dict: HashMap<String, PyBound<PyDict>>) -> PyResult<HashMa
             "float8_e5m2" => Dtype::F8_E5M2,
             "float8_e5m2fnuz" => Dtype::F8_E5M2FNUZ,
             "float8_e8m0fnu" => Dtype::E8M0,
+            "float6_e2m3fn" => Dtype::F6_E2M3,
+            "float6_e3m2fn" => Dtype::F6_E3M2,
             "float4_e2m1fn_x2" => Dtype::F4,
             "complex64" => Dtype::C64,
             dtype_str => {
