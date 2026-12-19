@@ -400,6 +400,29 @@ class TorchTestCase(unittest.TestCase):
             assert reloaded["test"].device == torch.device("cuda:0")
             self.assertTrue(torch.equal(torch.arange(4).view((2, 2)), reloaded["test"]))
 
+    def test_cpu_tensors_ignore_the_default_device(self):
+        data = {
+            "empty": torch.zeros((0, 3)),
+            "test": torch.arange(12, dtype=torch.float32).view((3, 4)),
+        }
+        local = "./tests/data/out_safe_pt_default_device.safetensors"
+        save_file(data, local)
+        with torch.device("meta"):
+            loaded = [load(open(local, "rb").read())]
+            for backend in ["mmap", "pread"]:
+                loaded.append(load_file(local, backend=backend))
+                with safe_open(local, framework="pt", backend=backend) as f:
+                    loaded.append(
+                        {
+                            "test": f.get_slice("test")[:],
+                            "empty": f.get_slice("empty")[:],
+                        }
+                    )
+        for tensors in loaded:
+            for k, v in data.items():
+                self.assertEqual(tensors[k].device, torch.device("cpu"))
+                self.assertTrue(torch.equal(tensors[k], v))
+
     @unittest.skipIf(
         not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
         "MPS is not available",
