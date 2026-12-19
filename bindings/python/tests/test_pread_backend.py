@@ -236,6 +236,22 @@ class PreadBackendTests(unittest.TestCase):
         with self.assertRaises(Exception):
             safe_open(self.path, framework="pt", device="cpu", backend="not_a_backend")
 
+    def test_header_errors_match_mmap(self):
+        for data in (
+            b"short",
+            struct.pack("<Q", 2**64 - 1),
+            struct.pack("<Q", 100) + b"{}",
+            struct.pack("<Q", 2) + b"{}trailing bytes",
+        ):
+            with self.subTest(data=data):
+                with open(self.path, "wb") as f:
+                    f.write(data)
+                with self.assertRaises(SafetensorError) as mmap_error:
+                    safe_open(self.path, framework="pt", backend="mmap")
+                with self.assertRaises(SafetensorError) as pread_error:
+                    safe_open(self.path, framework="pt", backend="pread")
+                self.assertEqual(str(pread_error.exception), str(mmap_error.exception))
+
     def test_truncated_header_is_rejected(self):
         bad_path = os.path.join(self.tempdir.name, "truncated.safetensors")
         with open(self.path, "rb") as src, open(bad_path, "wb") as dst:

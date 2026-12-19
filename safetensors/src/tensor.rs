@@ -462,7 +462,33 @@ impl<'data> SafeTensors<'data> {
     /// Given a byte-buffer representing the whole safetensor file
     /// parses the header, and returns the size of the header + the parsed data.
     pub fn read_metadata(buffer: &'data [u8]) -> Result<(usize, Metadata), SafeTensorError> {
-        let buffer_len = buffer.len();
+        let n = Self::header_len(buffer, buffer.len())?;
+        Self::parse_header(&buffer[N_LEN..N_LEN + n], buffer.len())
+    }
+
+    /// Read only the length prefix and JSON header from a safetensors stream.
+    ///
+    /// The reader must start at the length prefix. Pass the full file length,
+    /// including the prefix and header, to validate the tensor offsets.
+    #[cfg(feature = "std")]
+    pub fn read_metadata_from_reader(
+        mut reader: impl std::io::Read,
+        file_len: u64,
+    ) -> Result<(usize, Metadata), SafeTensorError> {
+        let file_len =
+            usize::try_from(file_len).map_err(|_| SafeTensorError::ValidationOverflow)?;
+        if file_len < N_LEN {
+            return Err(SafeTensorError::HeaderTooSmall);
+        }
+        let mut prefix = [0; N_LEN];
+        reader.read_exact(&mut prefix)?;
+        let n = Self::header_len(&prefix, file_len)?;
+        let mut header = vec![0; n];
+        reader.read_exact(&mut header)?;
+        Self::parse_header(&header, file_len)
+    }
+
+    fn header_len(buffer: &[u8], file_len: usize) -> Result<usize, SafeTensorError> {
         let Some(header_size_bytes) = buffer.get(..N_LEN) else {
             return Err(SafeTensorError::HeaderTooSmall);
         };
@@ -481,17 +507,22 @@ impl<'data> SafeTensors<'data> {
             .checked_add(N_LEN)
             .ok_or(SafeTensorError::InvalidHeaderLength)?;
 
-        // the `.get(start..stop)` returns None if either index is out of bounds,
-        // so this implicitly also ensures that `stop <= buffer.len()`.
-        let Some(header_bytes) = buffer.get(N_LEN..stop) else {
+        if stop > file_len {
             return Err(SafeTensorError::InvalidHeaderLength);
-        };
+        }
+        Ok(n)
+    }
+
+    fn parse_header(
+        header_bytes: &[u8],
+        file_len: usize,
+    ) -> Result<(usize, Metadata), SafeTensorError> {
+        let n = header_bytes.len();
         let string = core::str::from_utf8(header_bytes).map_err(SafeTensorError::InvalidHeader)?;
         let metadata: HashMetadata =
             serde_json::from_str(string).map_err(SafeTensorError::InvalidHeaderDeserialization)?;
         let metadata: Metadata = metadata.try_into()?;
-        let buffer_end = metadata.data_len();
-        if buffer_end + N_LEN + n != buffer_len {
+        if metadata.data_len() != file_len - (N_LEN + n) {
             return Err(SafeTensorError::MetadataIncompleteBuffer);
         }
 
@@ -1577,6 +1608,35 @@ mod tests {
             }
             Err(err) => panic!("Unexpected error {err:?}"),
             Ok(_) => panic!("This should not be able to be deserialized"),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_read_metadata_from_reader_leaves_data_unread() {
+        let header = br#"{"x":{"dtype":"U8","shape":[3],"data_offsets":[0,3]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header);
+        file.extend_from_slice(b"abc");
+        let len = file.len() as u64;
+
+        let mut reader = file.as_slice();
+        let (n, metadata) = SafeTensors::read_metadata_from_reader(&mut reader, len).unwrap();
+        assert_eq!(n, header.len());
+        assert_eq!(metadata.info("x").unwrap().data_offsets, (0, 3));
+        assert_eq!(reader, b"abc");
+
+        let truncated = &file[..N_LEN + n - 1];
+        assert!(matches!(
+            SafeTensors::read_metadata_from_reader(truncated, len),
+            Err(SafeTensorError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        for wrong_len in [len - 1, len + 1] {
+            assert!(matches!(
+                SafeTensors::read_metadata_from_reader(file.as_slice(), wrong_len),
+                Err(SafeTensorError::MetadataIncompleteBuffer)
+            ));
         }
     }
 
