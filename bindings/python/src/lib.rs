@@ -2036,17 +2036,9 @@ impl Open {
                     ]
                     .into_py_dict(py)?;
                     let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
-                    let mut shape = info.shape.to_vec();
-                    if info.dtype == Dtype::F4 {
-                        let n = shape.len();
-                        if shape[n - 1] % 2 != 0 {
-                            return Err(SafetensorError::new_err(format!(
-                                "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
-                            )));
-                        }
-                        shape[n - 1] /= 2;
-                    }
-                    let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
+                    let shape: Py<PyAny> = torch_storage_shape(info.dtype, &info.shape)?
+                        .into_pyobject(py)?
+                        .into();
 
                     let start = (info.data_offsets.0 + self.offset) as isize;
                     let stop = (info.data_offsets.1 + self.offset) as isize;
@@ -3014,6 +3006,17 @@ impl PySafeSlice {
                     .getattr(intern!(py, "__getitem__"))?
                     .call1((slice,))?;
 
+                if self.info.dtype == Dtype::F4 {
+                    // torch would index the packed shape: slice the header's, as
+                    // the other backends do
+                    let bytes = torch
+                        .getattr(intern!(py, "asarray"))?
+                        .call((storage_slice,), Some(&kwargs))?
+                        .call_method0(intern!(py, "numpy"))?
+                        .call_method0(intern!(py, "tobytes"))?;
+                    return self.slice_bytes_to_tensor(slices, bytes.cast::<PyBytes>()?.as_bytes());
+                }
+
                 let slices = slices.into_pyobject(py)?;
 
                 let sys = PyModule::import(py, intern!(py, "sys"))?;
@@ -3482,17 +3485,20 @@ fn create_tensor<'a>(
         // numpy has no bfloat16: the bytes reach MLX as uint16
         let mlx_bf16 = *framework == Framework::Mlx && dtype == Dtype::BF16;
         let dtype = if mlx_bf16 { Dtype::U16 } else { dtype };
-        let dtype: Py<PyAny> = get_pydtype(module, dtype, &library)?;
         let count: usize = shape.iter().product();
-        let shape = shape.to_vec();
+        let shape = match library {
+            Framework::Pytorch => torch_storage_shape(dtype, shape)?,
+            _ => shape.to_vec(),
+        };
+        let dtype: Py<PyAny> = get_pydtype(module, dtype, &library)?;
         let tensor = if count == 0 {
             // Torch==1.10 does not allow frombuffer on empty buffers so we create
             // the tensor manually.
-            // let zeros = module.getattr(intern!(py, "zeros"))?;
+            // `empty`, as torch cannot fill a packed F4 tensor with zeros
             let shape: Py<PyAny> = shape.clone().into_pyobject(py)?.into();
             let args = (shape,);
             let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
-            module.call_method("zeros", args, Some(&kwargs))?
+            module.call_method("empty", args, Some(&kwargs))?
         } else {
             // let frombuffer = module.getattr(intern!(py, "frombuffer"))?;
             let kwargs = [
