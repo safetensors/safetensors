@@ -501,7 +501,14 @@ def _to_ndarray(tensor: torch.Tensor):
         # Moving tensor to cpu before saving
         tensor = tensor.to("cpu")
     tensor = tensor.detach().resolve_conj().resolve_neg()
-    data = tensor.reshape(-1).view(torch.uint8).numpy()
+    flat = tensor.reshape(-1)
+    if flat.stride(0) != 1:
+        # PyTorch ignores the stride of a dimension of size one (or zero) when it decides
+        # contiguity, and `reshape` keeps it, so `x[1::4]` with one element is contiguous
+        # yet has stride 4, which the byte view below rejects. Its elements are still
+        # packed, so restate the same storage with stride 1 instead of copying it.
+        flat = flat.as_strided((flat.numel(),), (1,))
+    data = flat.view(torch.uint8).numpy()
     if sys.byteorder == "big":
         import numpy as np
 
