@@ -17,6 +17,14 @@ except Exception:
     npu_present = False
 
 
+requires_e8m0 = unittest.skipUnless(
+    hasattr(torch, "float8_e8m0fnu"), "E8M0 is unavailable"
+)
+requires_fp4 = unittest.skipUnless(
+    hasattr(torch, "float4_e2m1fn_x2"), "FP4 is unavailable"
+)
+
+
 class TorchTestCase(unittest.TestCase):
     def test_serialization(self):
         data = torch.zeros((2, 2), dtype=torch.int32)
@@ -127,18 +135,16 @@ class TorchTestCase(unittest.TestCase):
         self.assertEqual(reloaded["test"].dtype, torch.float8_e5m2)
         self.assertEqual(reloaded["test"].item(), -0.5)
 
+    @requires_e8m0
     def test_odd_dtype_fp8_e8m0(self):
-        if not hasattr(torch, "float8_e8m0fnu"):
-            return  # torch.float8_e8m0fnu requires 2.8
-
         # E8M0 only represents positive powers of 2, so pick one that casts without loss.
         data = {"test": torch.tensor([0.5], dtype=torch.float8_e8m0fnu)}
         local = "./tests/data/out_safe_pt_mmap_small_e8m0.safetensors"
 
         save_file(data, local)
-        reloaded = load_file(local)
-        self.assertEqual(reloaded["test"].dtype, torch.float8_e8m0fnu)
-        self.assertEqual(reloaded["test"].item(), 0.5)
+        for reloaded in (load_file(local), load(save(data))):
+            self.assertEqual(reloaded["test"].dtype, torch.float8_e8m0fnu)
+            self.assertEqual(reloaded["test"].item(), 0.5)
 
     def test_odd_dtype_fp8_fnuz(self):
         if not hasattr(torch, "float8_e4m3fnuz"):
@@ -162,26 +168,49 @@ class TorchTestCase(unittest.TestCase):
         self.assertEqual(reloaded["test2"].dtype, torch.float8_e5m2fnuz)
         self.assertEqual(reloaded["test2"].item(), 0.5)
 
+    @requires_fp4
+    @requires_e8m0
     def test_odd_dtype_fp4(self):
-        if not hasattr(torch, "float4_e2m1fn_x2"):
-            return  # torch.float4_e2m1fn_x2 requires 2.8
-
-        test1 = torch.tensor([0.0], dtype=torch.float8_e8m0fnu)
-        test2 = torch.empty(2, 2, device="cpu", dtype=torch.float4_e2m1fn_x2)
+        packed = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
         data = {
-            "test1": test1,
-            "test2": test2,
+            "weights": packed.view(torch.float4_e2m1fn_x2),
+            "scales": torch.tensor([0.5], dtype=torch.float8_e8m0fnu),
         }
         local = "./tests/data/out_safe_pt_mmap_fp4.safetensors"
 
         save_file(data, local)
-        reloaded = load_file(local)
-        # note: PyTorch doesn't implement torch.equal for float8 so we just compare the single element
-        self.assertEqual(reloaded["test1"].dtype, torch.float8_e8m0fnu)
-        self.assertEqual(reloaded["test1"], test1)
-        self.assertEqual(reloaded["test2"].dtype, torch.float4_e2m1fn_x2)
-        # TODO RuntimeError: "eq_cpu" not implemented for 'Float4_e2m1fn_x2'
-        # self.assertEqual(reloaded["test2"], test2)
+        for reloaded in (load_file(local), load(save(data))):
+            self.assertEqual(reloaded["scales"].dtype, torch.float8_e8m0fnu)
+            self.assertEqual(reloaded["scales"].item(), 0.5)
+            tensor = reloaded["weights"]
+            self.assertEqual(tensor.dtype, torch.float4_e2m1fn_x2)
+            self.assertEqual(tensor.shape, packed.shape)
+            self.assertTrue(torch.equal(tensor.view(torch.uint8), packed))
+
+    def test_load_empty_low_precision(self):
+        for name, code in (("float4_e2m1fn_x2", "F4"), ("float8_e8m0fnu", "F8_E8M0")):
+            with self.subTest(dtype=code):
+                # TensorSpec can describe the dtype even when torch lacks it.
+                spec = TensorSpec(dtype=name, shape=[0, 4], data=b"")
+                payload = serialize({"test": spec})
+                if not hasattr(torch, name):
+                    with self.assertRaisesRegex(KeyError, code):
+                        load(payload)
+                    continue
+
+                with torch.device("meta"):
+                    reloaded = load(payload)["test"]
+                self.assertEqual(reloaded.device.type, "cpu")
+                self.assertEqual(reloaded.dtype, getattr(torch, name))
+                self.assertEqual(reloaded.shape, (0, 4))
+
+    @requires_fp4
+    def test_load_fp4_odd_last_dimension(self):
+        # The file format allows this empty shape, but PyTorch packs pairs per row.
+        header = b'{"test":{"dtype":"F4","shape":[0,3],"data_offsets":[0,0]}}'
+        header += b" " * (-len(header) % 8)
+        with self.assertRaisesRegex(SafetensorError, "last dim"):
+            load(len(header).to_bytes(8, "little") + header)
 
     def test_zero_sized(self):
         data = {
@@ -394,9 +423,7 @@ class TorchTestCase(unittest.TestCase):
         not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
         "MPS is not available",
     )
-    @unittest.skipIf(
-        not hasattr(torch, "float4_e2m1fn_x2"), "float4_e2m1fn_x2 requires torch 2.8"
-    )
+    @requires_fp4
     def test_mps_fp4(self):
         # Packed dtype: safetensors records the logical element count, torch
         # stores it at half the last-dim length. The MPS loader must halve the
