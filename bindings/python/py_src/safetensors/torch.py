@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 import torch
 from safetensors import (
     FileLayout,
+    SafetensorError,
     TensorSpec,
     deserialize,
     safe_open,
@@ -381,6 +382,7 @@ def load_file(
 def load(data: bytes) -> Dict[str, torch.Tensor]:
     """
     Loads a safetensors file into torch format from pure bytes.
+    For packed FP4 tensors, the last dimension counts pairs of FP4 values.
 
     Args:
         data (`bytes`):
@@ -457,6 +459,12 @@ _TYPES = {
     "U16": torch.uint16,
 }
 
+if _float8_e8m0 is not None:
+    _TYPES["F8_E8M0"] = _float8_e8m0
+
+if _float4_e2m1_x2 is not None:
+    _TYPES["F4"] = _float4_e2m1_x2
+
 
 def _getdtype(dtype_str: str) -> torch.dtype:
     return _TYPES[dtype_str]
@@ -466,13 +474,21 @@ def _view2torch(safeview) -> Dict[str, torch.Tensor]:
     result = {}
     for k, v in safeview:
         dtype = _getdtype(v["dtype"])
+        shape = v["shape"]
+        if v["dtype"] == "F4":
+            if shape[-1] % 2 != 0:
+                raise SafetensorError(
+                    f"f4_x2 dtype requires the last dim be divisible by 2 in torch: got {shape}"
+                )
+            # PyTorch packs two FP4 values per element along the last dimension.
+            shape = [*shape[:-1], shape[-1] // 2]
         if len(v["data"]) == 0:
             # Workaround because frombuffer doesn't accept zero-size tensors
-            assert any(x == 0 for x in v["shape"])
-            arr = torch.empty(v["shape"], dtype=dtype)
+            assert any(x == 0 for x in shape)
+            arr = torch.empty(shape, dtype=dtype, device="cpu")
         else:
-            arr = torch.frombuffer(v["data"], dtype=dtype).reshape(v["shape"])
-        if sys.byteorder == "big":
+            arr = torch.frombuffer(v["data"], dtype=dtype).reshape(shape)
+        if sys.byteorder == "big" and arr.element_size() > 1:
             arr = torch.from_numpy(arr.numpy().byteswap(inplace=False))
         result[k] = arr
 
