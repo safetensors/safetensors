@@ -194,6 +194,48 @@ class TorchTestCase(unittest.TestCase):
         reloaded = load(open(local, "rb").read())
         self.assertTrue(torch.equal(data["test"], reloaded["test"]))
 
+    @unittest.skipUnless(
+        hasattr(torch, "float4_e2m1fn_x2"), "float4_e2m1fn_x2 requires torch 2.8"
+    )
+    def test_packed_fp4_on_every_backend(self):
+        # torch stores two FP4 values per element: the header's last dimension
+        # is twice the tensor's.
+        packed = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
+        data = {
+            "weights": packed.view(torch.float4_e2m1fn_x2),
+            "empty": torch.empty(0, 4, dtype=torch.float4_e2m1fn_x2),
+        }
+        local = "./tests/data/out_safe_pt_fp4_backends.safetensors"
+        save_file(data, local)
+
+        def check(tensor, expected):
+            self.assertEqual(tensor.dtype, torch.float4_e2m1fn_x2)
+            self.assertEqual(tensor.shape, expected.shape)
+            self.assertTrue(torch.equal(tensor.view(torch.uint8), expected))
+
+        for backend in ("mmap", "pread"):
+            with self.subTest(backend=backend):
+                reloaded = load_file(local, backend=backend)
+                check(reloaded["weights"], packed)
+                self.assertEqual(reloaded["empty"].shape, (0, 4))
+
+                with safe_open(local, framework="pt", backend=backend) as f:
+                    check(f.get_tensor("weights"), packed)
+                    self.assertEqual(f.get_slice("empty")[:].shape, (0, 4))
+
+                    # a slice is indexed like the header's shape
+                    tslice = f.get_slice("weights")
+                    self.assertEqual(tslice.get_shape(), [8, 64])
+                    check(tslice[:], packed)
+                    check(tslice[2:8:3], packed[2:8:3])
+                    check(tslice[3], packed[3])
+                    check(tslice[:, 4:16], packed[:, 2:8])
+                    check(tslice[3, :8], packed[3, :4])
+                    # half of an element cannot be read
+                    for index in (slice(None, 3), slice(1, 3), 0, slice(None, None, 2)):
+                        with self.assertRaisesRegex(SafetensorError, "byte boundary"):
+                            tslice[:, index]
+
     def test_multiple_zero_sized(self):
         data = {
             "test": torch.zeros((2, 0), dtype=torch.float),
