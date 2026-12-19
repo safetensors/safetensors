@@ -88,10 +88,11 @@ jobs:
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Install (torch)
+      - name: Install (torch, convert)
         run: |
           pip install uv
           uv pip install ${{ matrix.version.numpy }} ${{ matrix.version.torch }}
+          uv pip install ".[convert]"
         shell: bash
 
       - name: Install (tensorflow)
