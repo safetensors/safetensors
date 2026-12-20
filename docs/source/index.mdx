@@ -61,11 +61,20 @@ save_file(tensors, "model.safetensors")
 
 ## Format
 
-Let's say you have safetensors file named `model.safetensors`, then `model.safetensors` will have the following internal format:
+A Safetensors file starts with an 8-byte unsigned little-endian integer that gives the length of the JSON header in bytes.
+The header comes next, followed by the tensor data.
 
-<div class="flex justify-center">
-    <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/safetensors/safetensors-format.svg"/>
-</div>
+For example, the header for the tensors saved above can look like this:
+
+```json
+{
+  "attention": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
+  "embedding": {"dtype": "F32", "shape": [2, 2], "data_offsets": [24, 40]}
+}
+```
+
+Each pair of `data_offsets` counts bytes from the start of the tensor data, excluding the length field and header.
+The first offset is inclusive and the second is exclusive, so the six float32 values in `attention` occupy bytes 0 through 23.
 
 ## Featured Projects
 
