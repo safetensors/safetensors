@@ -3441,6 +3441,37 @@ impl<'py> PinnedCpuDest<'py> {
     }
 }
 
+/// A copy of the 1-D `tensor` with the bytes of each element reversed: torch has
+/// no `byteswap`, and numpy lacks some of its dtypes.
+fn torch_byteswap<'py>(
+    tensor: &PyBound<'py, PyAny>,
+    dtype: Dtype,
+) -> PyResult<PyBound<'py, PyAny>> {
+    // a complex number is two floats, each in the file's byte order
+    let size = match dtype {
+        Dtype::C64 => 4,
+        _ => dtype.bitsize() / 8,
+    };
+    if size <= 1 {
+        return Ok(tensor.clone());
+    }
+    let py = tensor.py();
+    let uint8 = get_pydtype(
+        get_module(py, &TORCH_MODULE)?,
+        Dtype::U8,
+        &Framework::Pytorch,
+    )?;
+    tensor
+        .call_method1(intern!(py, "view"), (uint8,))?
+        .call_method1(intern!(py, "reshape"), ((-1, size),))?
+        .call_method1(intern!(py, "flip"), (-1,))?
+        .call_method1(intern!(py, "reshape"), (-1,))?
+        .call_method1(
+            intern!(py, "view"),
+            (tensor.getattr(intern!(py, "dtype"))?,),
+        )
+}
+
 fn create_tensor<'a>(
     framework: &'a Framework,
     dtype: Dtype,
@@ -3482,6 +3513,7 @@ fn create_tensor<'a>(
         // numpy has no bfloat16: the bytes reach MLX as uint16
         let mlx_bf16 = *framework == Framework::Mlx && dtype == Dtype::BF16;
         let dtype = if mlx_bf16 { Dtype::U16 } else { dtype };
+        let element = dtype;
         let dtype: Py<PyAny> = get_pydtype(module, dtype, &library)?;
         let count: usize = shape.iter().product();
         let shape = shape.to_vec();
@@ -3504,11 +3536,15 @@ fn create_tensor<'a>(
             let sys = PyModule::import(py, intern!(py, "sys"))?;
             let byteorder: String = sys.getattr(intern!(py, "byteorder"))?.extract()?;
             if byteorder == "big" {
-                let inplace_kwargs =
-                    [(intern!(py, "inplace"), PyBool::new(py, false))].into_py_dict(py)?;
-                tensor = tensor
-                    .getattr("byteswap")?
-                    .call((), Some(&inplace_kwargs))?;
+                tensor = if library == Framework::Pytorch {
+                    torch_byteswap(&tensor, element)?
+                } else {
+                    let inplace_kwargs =
+                        [(intern!(py, "inplace"), PyBool::new(py, false))].into_py_dict(py)?;
+                    tensor
+                        .getattr("byteswap")?
+                        .call((), Some(&inplace_kwargs))?
+                };
             }
             tensor
         };

@@ -212,6 +212,38 @@ class TorchTestCase(unittest.TestCase):
         with self.assertRaisesRegex(SafetensorError, "last dim"):
             load(len(header).to_bytes(8, "little") + header)
 
+    def test_pread_backend_reads_every_dtype(self):
+        # also on a big-endian machine, where each element is byte-swapped
+        data = {
+            str(dtype): torch.arange(12).to(dtype).view(3, 4)
+            for dtype in (
+                torch.bool,
+                torch.int8,
+                torch.int16,
+                torch.int64,
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            )
+        }
+        data["complex"] = torch.complex(torch.arange(6.0), -torch.arange(6.0))
+        local = "./tests/data/out_safe_pt_pread_dtypes.safetensors"
+        save_file(data, local)
+
+        reloaded = load_file(local, backend="pread")
+        with safe_open(local, framework="pt", backend="pread") as f:
+            for name, tensor in data.items():
+                with self.subTest(dtype=name):
+                    for loaded in (
+                        reloaded[name],
+                        f.get_tensor(name),
+                        f.get_slice(name)[:],
+                    ):
+                        self.assertEqual(loaded.dtype, tensor.dtype)
+                        self.assertTrue(torch.equal(loaded, tensor))
+                    self.assertTrue(torch.equal(f.get_slice(name)[1:], tensor[1:]))
+
     def test_zero_sized(self):
         data = {
             "test": torch.zeros((2, 0), dtype=torch.float),
