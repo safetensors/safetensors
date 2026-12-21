@@ -543,6 +543,12 @@ pub(super) mod tests {
                     let head = source
                         .read(&mut buf[at.clone()], offset as u64, len)
                         .unwrap();
+                    // the bytes alone prove nothing: an unaligned read gets the same ones
+                    // through the page cache
+                    #[cfg(target_os = "macos")]
+                    if direct == Some(true) {
+                        assert_eq!(head, offset % DIRECT_ALIGN);
+                    }
                     assert_eq!(
                         &buf[at.start + head..][..len],
                         &data[offset..offset + len],
@@ -550,6 +556,54 @@ pub(super) mod tests {
                     );
                 }
             }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_write_file_is_direct_as_asked() {
+        use super::{read_cached, write_file};
+        use crate::engine::{
+            pool::{Slab, SlabPool},
+            transfer::{CHUNK_SIZE, Error, Source, Staged},
+        };
+
+        struct Bytes(Vec<u8>);
+        impl Source for Bytes {
+            fn fill(&self, file: Range<u64>, mut slab: Slab) -> Result<Staged, Error> {
+                let bytes = &self.0[file.start as usize..file.end as usize];
+                slab[..bytes.len()].copy_from_slice(bytes);
+                Ok(Staged::new(slab, 0, file))
+            }
+        }
+
+        let chunk = CHUNK_SIZE.get();
+        let (probe_path, probe, _) = random_file("write_probe", DIRECT_ALIGN);
+        let supported = FileHandle::new(probe, Some(true), true).direct.is_some();
+        std::fs::remove_file(probe_path).unwrap();
+        if !supported {
+            eprintln!("skipped: no direct writes in {:?}", std::env::temp_dir());
+            return;
+        }
+        let mut rng = Rng(7);
+        let from = Bytes((0..chunk + 1).map(|_| rng.below(256) as u8).collect());
+        let pool = SlabPool::host(2, SLAB_SIZE);
+        let path = std::env::temp_dir().join(format!("st_write_{}", std::process::id()));
+        // with `None`, a file larger than a chunk is written directly, and a file
+        // of exactly one chunk is not
+        for (direct, size, expected) in [
+            (Some(true), 3 * DIRECT_ALIGN + 5, true),
+            (Some(false), chunk + 1, false),
+            (None, chunk, false),
+            (None, chunk + 1, true),
+        ] {
+            write_file(&path, size as u64, &from, &pool, 2, direct).unwrap();
+            let file = File::open(&path).unwrap();
+            // a direct write leaves nothing in the page cache
+            let cached = read_cached(&file, &mut [0u8; DIRECT_ALIGN], 0) == DIRECT_ALIGN;
+            assert_eq!(cached, !expected, "{direct:?}, {size} bytes");
+            assert!(std::fs::read(&path).unwrap() == from.0[..size]);
         }
         std::fs::remove_file(path).unwrap();
     }
