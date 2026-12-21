@@ -3043,7 +3043,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'testing'", specifier = ">=6.70.2" },
     { name = "jax", marker = "extra == 'jax'", specifier = ">=0.3.25" },
     { name = "jaxlib", marker = "extra == 'jax'", specifier = ">=0.3.25" },
-    { name = "mlx", marker = "extra == 'mlx'", specifier = ">=0.0.9" },
+    { name = "mlx", marker = "extra == 'mlx'", specifier = ">=0.26" },
     { name = "numpy", marker = "extra == 'numpy'", specifier = ">=1.24.6" },
     { name = "paddlepaddle", marker = "extra == 'paddlepaddle'", specifier = ">=2.4.1" },
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=9.0" },
