@@ -235,7 +235,11 @@ class TorchTestCase(unittest.TestCase):
         with safe_open(local, framework="pt", backend="pread") as f:
             for name, tensor in data.items():
                 with self.subTest(dtype=name):
-                    for loaded in (reloaded[name], f.get_tensor(name), f.get_slice(name)[:]):
+                    for loaded in (
+                        reloaded[name],
+                        f.get_tensor(name),
+                        f.get_slice(name)[:],
+                    ):
                         self.assertEqual(loaded.dtype, tensor.dtype)
                         self.assertTrue(torch.equal(loaded, tensor))
                     self.assertTrue(torch.equal(f.get_slice(name)[1:], tensor[1:]))
