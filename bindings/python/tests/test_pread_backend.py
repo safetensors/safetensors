@@ -131,6 +131,52 @@ class PreadBackendTests(unittest.TestCase):
         sd = load_file_pt(self.path, backend="pread")
         self._assert_state_dict_equal(sd)
 
+    @unittest.skipUnless(
+        hasattr(torch, "float4_e2m1fn_x2"), "float4_e2m1fn_x2 requires torch 2.8"
+    )
+    def test_packed_fp4_round_trip(self):
+        packed = torch.arange(12, dtype=torch.uint8).reshape(3, 4)
+        for raw in (packed, packed[:0]):
+            with self.subTest(shape=raw.shape):
+                save_file({"x": raw.view(torch.float4_e2m1fn_x2)}, self.path)
+                with safe_open(self.path, framework="pt", backend="pread") as f:
+                    self.assertEqual(f.get_tensor_meta("x").shape, [raw.shape[0], 8])
+                    tensor = f.get_tensor("x")
+                with torch.device("meta"):
+                    loaded = load_file_pt(self.path, device="cpu", backend="pread")["x"]
+                for actual in (tensor, loaded):
+                    self.assertEqual(actual.device.type, "cpu")
+                    self.assertEqual(actual.dtype, torch.float4_e2m1fn_x2)
+                    self.assertEqual(actual.shape, raw.shape)
+                    self.assertTrue(torch.equal(actual.view(torch.uint8), raw))
+
+    @unittest.skipUnless(
+        hasattr(torch, "float4_e2m1fn_x2"), "float4_e2m1fn_x2 requires torch 2.8"
+    )
+    def test_empty_fp4_deterministic(self):
+        empty = torch.empty(2, 0, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        save_file({"x": empty}, self.path)
+
+        deterministic = torch.utils.deterministic
+        mode = torch.get_deterministic_debug_mode()
+        fill = deterministic.fill_uninitialized_memory
+        self.addCleanup(torch.set_deterministic_debug_mode, mode)
+        self.addCleanup(setattr, deterministic, "fill_uninitialized_memory", fill)
+        torch.use_deterministic_algorithms(True)
+        deterministic.fill_uninitialized_memory = True
+
+        actual = load_file_pt(self.path, backend="pread")["x"]
+        self.assertEqual(actual.dtype, empty.dtype)
+        self.assertEqual(actual.shape, empty.shape)
+
+    def test_packed_fp4_odd_width(self):
+        # Six values fit in three bytes, but torch packs pairs within each row.
+        header = b'{"x":{"dtype":"F4","shape":[2,3],"data_offsets":[0,3]}}'
+        with open(self.path, "wb") as f:
+            f.write(struct.pack("<Q", len(header)) + header + bytes(3))
+        with self.assertRaisesRegex(SafetensorError, "last dim"):
+            load_file_pt(self.path, backend="pread")
+
     def test_default_backend_unchanged(self):
         # mmap and pread must produce identical bytes.
         with safe_open(self.path, framework="pt", device="cpu") as f:

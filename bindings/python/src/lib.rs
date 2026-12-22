@@ -2123,7 +2123,7 @@ impl Open {
         let nbytes = end - begin;
         let file_offset = (self.offset + begin) as u64;
 
-        let array: Py<PyAny> = Python::attach(|py| -> PyResult<Py<PyAny>> {
+        let read = |py: Python<'_>| -> PyResult<Py<PyAny>> {
             let pyarray = PyByteArray::new_with(py, nbytes, |dst| {
                 if !dst.is_empty() {
                     read_exact_at(file, dst, file_offset).map_err(|e| {
@@ -2135,7 +2135,36 @@ impl Open {
                 Ok(())
             })?;
             Ok(pyarray.into_any().into())
-        })?;
+        };
+
+        if self.framework == Framework::Pytorch
+            && self.device == Device::Cpu
+            && info.dtype == Dtype::F4
+        {
+            let shape = torch_storage_shape(info.dtype, &info.shape)?;
+            return Python::attach(|py| {
+                let torch = get_module(py, &TORCH_MODULE)?;
+                let dtype = get_pydtype(torch, info.dtype, &self.framework)?;
+                let tensor = if nbytes == 0 {
+                    // frombuffer rejects empty buffers. In deterministic mode even
+                    // torch.empty fills its output, which FP4 doesn't support.
+                    let uint8 = get_pydtype(torch, Dtype::U8, &self.framework)?;
+                    let kwargs = [(intern!(py, "dtype"), uint8)].into_py_dict(py)?;
+                    kwargs.set_item(intern!(py, "device"), intern!(py, "cpu"))?;
+                    torch
+                        .call_method(intern!(py, "empty"), (shape,), Some(&kwargs))?
+                        .call_method1(intern!(py, "view"), (dtype,))?
+                } else {
+                    let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+                    torch
+                        .call_method(intern!(py, "frombuffer"), (read(py)?,), Some(&kwargs))?
+                        .call_method1(intern!(py, "reshape"), (shape,))?
+                };
+                Ok(tensor.unbind())
+            });
+        }
+
+        let array = Python::attach(read)?;
         create_tensor(
             &self.framework,
             info.dtype,
