@@ -178,6 +178,9 @@ def save_model(
     Returns:
         `FileLayout`: where the file holds each tensor, see [`save_file`].
     """
+    if metadata is not None:
+        metadata = metadata.copy()
+
     state_dict = model.state_dict()
     to_removes = _remove_duplicate_names(state_dict)
 
