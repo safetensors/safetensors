@@ -1,0 +1,54 @@
+name: byte-mover
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "byte-mover/**"
+      - ".github/workflows/byte-mover.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        toolchain: [stable]
+        include:
+          - os: ubuntu-latest
+            toolchain: "1.88.0"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
+        run: cargo fmt --check -p byte-mover
+
+      - name: Lint with Clippy
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo clippy --locked -p byte-mover --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p byte-mover --all-targets --no-default-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked -p byte-mover -- --nocapture
+
+      - name: Run tests without io_uring
+        run: cargo test --locked -p byte-mover --no-default-features
