@@ -1,6 +1,8 @@
-//! Every transfer between a file and memory is one pipeline: a worker takes a
-//! slab from a [`SlabPool`], fills it with a chunk of the file from a
-//! [`Source`], and drains it to a [`Sink`], until the [`Plan`]'s chunks run out.
+//! Workers move chunks of a [`Plan`] from a [`Source`] to a [`Sink`].
+//! A sink can pull a chunk directly from the source or let the worker
+//! stage it in a buffer from a [`SlabPool`].
+
+pub mod pool;
 
 use std::{
     fmt::Display,
@@ -12,7 +14,7 @@ use std::{
     },
 };
 
-use super::pool::{Slab, SlabPool};
+use pool::{Slab, SlabPool};
 
 /// The most bytes a worker moves at once
 pub const CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
@@ -23,7 +25,8 @@ pub enum Error {
     Io(std::io::Error),
     /// A source or sink failed
     Other(Box<dyn std::error::Error + Send + Sync>),
-    /// The transfer was stopped before it reached this chunk
+    /// The transfer was already stopped. A worker exits without recording
+    /// a failure. Use [`Self::Io`] or [`Self::Other`] to report a new error.
     Stopped,
 }
 
@@ -228,6 +231,8 @@ pub fn work(plan: &Plan, from: &impl Source, to: &impl Sink, pool: &Arc<SlabPool
 
 /// Moves every chunk of `plan` from `from` to `to` on up to `threads` workers,
 /// and returns once they are done, with the first error.
+/// A sink that queues asynchronous copies must still wait for them before
+/// releasing the memory they use.
 pub fn transfer(
     plan: Plan,
     from: &impl Source,

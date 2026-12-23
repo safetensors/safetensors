@@ -6,10 +6,7 @@ rust-version.workspace = true
 repository = "https://github.com/safetensors/safetensors"
 license = "Apache-2.0"
 publish = false
-description = """
-Reads byte ranges of files into memory the caller owns: requests are queued,
-run by a pool of threads or an io_uring, and reaped one by one.
-"""
+description = "Parallel transfers between files and memory, and queued file reads"
 
 [features]
 default = ["io-uring"]

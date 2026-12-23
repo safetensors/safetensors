@@ -7,10 +7,8 @@ use std::{
     sync::{Arc, Condvar, Mutex},
 };
 
-use super::{
-    file::DIRECT_ALIGN,
-    transfer::{CHUNK_SIZE, Error, Fence},
-};
+use super::{CHUNK_SIZE, Error, Fence};
+use crate::DIRECT_ALIGN;
 
 /// A chunk's superset aligned to [`DIRECT_ALIGN`] fits in a slab
 pub const SLAB_SIZE: usize = CHUNK_SIZE.get() + 2 * DIRECT_ALIGN;
@@ -28,7 +26,7 @@ pub unsafe trait Backing: Send + Sync {
 }
 
 /// Zeroed host memory, aligned to [`DIRECT_ALIGN`]
-pub struct HostMemory {
+struct HostMemory {
     _bytes: Vec<u8>,
     /// of the aligned start in `_bytes`, taken with `as_mut_ptr`
     addr: usize,
@@ -36,7 +34,7 @@ pub struct HostMemory {
 }
 
 impl HostMemory {
-    pub fn new(size: usize) -> Self {
+    fn new(size: usize) -> Self {
         let padded = size.checked_add(DIRECT_ALIGN).expect("pool size overflows");
         let mut bytes = vec![0; padded];
         // `align_offset` may decline to align, the address cannot
@@ -76,6 +74,8 @@ pub struct Slab {
 
 impl Slab {
     /// Returns the slab to its pool, to be leased again once `fence` completed.
+    /// Keep the pool alive until the copy completes. Dropping the pool does
+    /// not wait for outstanding fences.
     pub fn release_after(mut self, fence: Arc<dyn Fence>) {
         self.pending = Some(fence);
     }
@@ -118,6 +118,7 @@ impl Drop for Slab {
     }
 }
 
+/// A shared pool of reusable staging buffers.
 pub struct SlabPool {
     backing: Box<dyn Backing>,
     slab_size: usize,
@@ -129,14 +130,27 @@ pub struct SlabPool {
 
 impl SlabPool {
     /// A pool of `slabs` slabs of `slab_size` bytes in host memory
+    ///
+    /// # Panics
+    ///
+    /// Panics if either argument is zero or the allocation size overflows.
     pub fn host(slabs: usize, slab_size: usize) -> Arc<Self> {
         let size = slabs.checked_mul(slab_size).expect("pool size overflows");
         Self::new(Box::new(HostMemory::new(size)), slab_size)
     }
 
     /// A pool of the slabs of `slab_size` bytes that fit in `backing`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slab_size` is zero or no slab fits in `backing`.
     pub fn new(backing: Box<dyn Backing>, slab_size: usize) -> Arc<Self> {
-        let free = (0..backing.size() / slab_size)
+        let size = backing.size();
+        assert!(
+            slab_size > 0 && slab_size <= size,
+            "pool must hold at least one nonempty slab"
+        );
+        let free = (0..size / slab_size)
             .map(|i| Slot {
                 offset: i * slab_size,
                 pending: None,
@@ -182,14 +196,13 @@ impl SlabPool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
 
-    use super::SlabPool;
-    use crate::engine::transfer::{Error, Fence};
+    use super::{Error, Fence, SlabPool};
 
     struct Flag(AtomicBool);
 
@@ -198,6 +211,12 @@ pub(crate) mod tests {
             self.0.store(true, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "pool must hold at least one nonempty slab")]
+    fn rejects_a_pool_that_can_never_lease_a_slab() {
+        SlabPool::host(0, 64);
     }
 
     #[test]
