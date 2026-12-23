@@ -18,6 +18,7 @@ serde_json = "1.0"
 path = "../../safetensors"
 
 [target.'cfg(unix)'.dependencies]
+byte-mover = { path = "../../byte-mover", default-features = false }
 libc = "0.2"
 
 # Metal-direct MTLBuffer path is Apple-silicon-only: Shared-mode buffers rely

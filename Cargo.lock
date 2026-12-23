@@ -814,6 +814,7 @@ dependencies = [
 name = "safetensors-python"
 version = "0.9.0-dev.0"
 dependencies = [
+ "byte-mover",
  "dlpark",
  "libc",
  "memmap2",
