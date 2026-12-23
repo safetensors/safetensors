@@ -48,6 +48,17 @@ class SafeTestCase(unittest.TestCase):
             tv = paddle_weights[k]
             self.assertTrue(np.allclose(v, tv))
 
+    def test_load_bytes_complex64(self):
+        data = {
+            "scalar": paddle.to_tensor(1 + 2j, dtype=paddle.complex64),
+            "matrix": paddle.to_tensor([[1 + 2j, 3 - 4j]], dtype=paddle.complex64),
+        }
+        reloaded = load(save(data))
+        for name, tensor in data.items():
+            self.assertEqual(reloaded[name].dtype, paddle.complex64)
+            self.assertEqual(reloaded[name].shape, tensor.shape)
+            self.assertTrue(np.array_equal(reloaded[name].numpy(), tensor.numpy()))
+
 
 @unittest.skipIf(not HAS_PADDLE, "Paddle is not available")
 class WithOpenCase(unittest.TestCase):
