@@ -1,5 +1,5 @@
 [workspace]
-members = ["safetensors", "bindings/python"]
+members = ["safetensors", "bindings/python", "byte-mover"]
 default-members = ["safetensors"]
 exclude = ["safetensors/fuzz"]
 resolver = "3"
