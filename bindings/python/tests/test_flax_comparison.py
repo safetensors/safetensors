@@ -10,7 +10,7 @@ if platform.system() != "Windows":
     from jax import random
     from flax.serialization import msgpack_restore, msgpack_serialize
     from safetensors import safe_open
-    from safetensors.flax import load_file, save_file
+    from safetensors.flax import load, load_file, save, save_file
 
 
 # Jax doesn't not exist on Windows
@@ -43,6 +43,21 @@ class LoadTestCase(unittest.TestCase):
         # Empty tensor != empty tensor on numpy, so comparing shapes
         # instead
         self.assertEqual(data["test"].shape, reloaded["test"].shape)
+
+    def test_load_bytes_ml_dtypes(self):
+        for dtype in [
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            jnp.float8_e4m3fnuz,
+            jnp.float8_e5m2,
+            jnp.float8_e5m2fnuz,
+        ]:
+            with self.subTest(dtype=dtype.__name__):
+                data = jnp.arange(-4, 4, dtype=jnp.float32).reshape(2, 4).astype(dtype)
+                reloaded = load(save({"test": data}))["test"]
+                self.assertEqual(reloaded.dtype, data.dtype)
+                self.assertEqual(reloaded.shape, data.shape)
+                self.assertTrue(jnp.array_equal(reloaded, data))
 
     def test_deserialization_safe(self):
         weights = load_file(self.sf_filename)

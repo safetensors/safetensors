@@ -179,8 +179,20 @@ _TYPES = {
     "C64": np.complex64,
 }
 
+# numpy has these once `ml_dtypes` is imported, as JAX and TensorFlow do
+_ML_DTYPES = {
+    "BF16": "bfloat16",
+    "F8_E4M3": "float8_e4m3fn",
+    "F8_E4M3FNUZ": "float8_e4m3fnuz",
+    "F8_E5M2": "float8_e5m2",
+    "F8_E5M2FNUZ": "float8_e5m2fnuz",
+    "F8_E8M0": "float8_e8m0fnu",
+}
+
 
 def _getdtype(dtype_str: str) -> np.dtype:
+    if dtype_str in _ML_DTYPES:
+        return np.dtype(_ML_DTYPES[dtype_str])
     return _TYPES[dtype_str]
 
 
