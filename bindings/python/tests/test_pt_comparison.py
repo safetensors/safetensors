@@ -111,6 +111,43 @@ class TorchTestCase(unittest.TestCase):
             b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\xbf\x00\x00\x80?",
         )
 
+    def test_lazy_conj_and_neg_views(self):
+        # Regression test for #831: lazy conjugate and negative views must
+        # serialize logical values without mutating the caller's view bits.
+        conj = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64).conj()
+        neg = torch._neg_view(torch.tensor([1.0, 3.0], dtype=torch.float32))
+        conj_neg = torch._neg_view(
+            torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64).conj()
+        )
+        conj_grad = torch.tensor(
+            [1 + 2j, 3 + 4j], dtype=torch.complex64, requires_grad=True
+        ).conj()
+        neg_grad = torch._neg_view(
+            torch.tensor([1.0, 3.0], dtype=torch.float32, requires_grad=True)
+        )
+        data = {
+            "conj": conj,
+            "neg": neg,
+            "conj_neg": conj_neg,
+            "conj_grad": conj_grad,
+            "neg_grad": neg_grad,
+        }
+
+        reloaded = load(save(data))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "lazy_views.safetensors")
+            save_file(data, path)
+            reloaded_file = load_file(path)
+
+        for name, expected in data.items():
+            self.assertTrue(torch.equal(reloaded[name], expected.detach()))
+            self.assertTrue(torch.equal(reloaded_file[name], expected.detach()))
+            self.assertFalse(reloaded[name].is_conj())
+            self.assertFalse(reloaded[name].is_neg())
+        self.assertTrue(conj.is_conj())
+        self.assertTrue(neg.is_neg())
+        self.assertTrue(conj_neg.is_conj() and conj_neg.is_neg())
+
     def test_odd_dtype_fp8_e4m3fn(self):
         if not hasattr(torch, "float8_e4m3fn"):
             return  # torch.float8_e4m3fn requires 2.1
