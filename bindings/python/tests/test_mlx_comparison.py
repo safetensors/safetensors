@@ -16,7 +16,7 @@ if platform.system() == "Darwin":
     except ImportError:
         pass
     if HAS_MLX:
-        from safetensors import safe_open
+        from safetensors import SafetensorError, TensorSpec, safe_open, serialize
         from safetensors.mlx import load, load_file, save, save_file
 
 
@@ -66,6 +66,11 @@ class LoadTestCase(unittest.TestCase):
         for loaded in [load_file(local), load(save(data)), mx.load(local)]:
             self.assertEqual(loaded["a"].dtype, mx.bfloat16)
             self.assertTrue(mx.array_equal(loaded["a"], data["a"]))
+
+    def test_unsupported_dtype(self):
+        spec = TensorSpec(dtype="float8_e4m3fn", shape=[2], data=bytes(2))
+        with self.assertRaisesRegex(SafetensorError, "Dtype not understood: F8_E4M3"):
+            load(serialize({"a": spec}))
 
     def test_save_strided(self):
         bf16 = mx.arange(10, dtype=mx.float32).astype(mx.bfloat16)

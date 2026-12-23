@@ -6,6 +6,7 @@ import numpy as np
 import mlx.core as mx
 from safetensors import (
     FileLayout,
+    SafetensorError,
     TensorSpec,
     deserialize,
     numpy,
@@ -166,6 +167,8 @@ def _view2mx(safeview) -> Dict[str, mx.array]:
         bf16 = v["dtype"] == "BF16"
         if bf16:
             v = {**v, "dtype": "U16"}
+        elif v["dtype"] not in numpy._TYPES:
+            raise SafetensorError(f"Dtype not understood: {v['dtype']}")
         array = mx.array(numpy._view2np([(k, v)])[k])
         result[k] = array.view(mx.bfloat16) if bf16 else array
     return result

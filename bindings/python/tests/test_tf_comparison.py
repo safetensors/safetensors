@@ -5,7 +5,7 @@ import numpy as np
 import tensorflow as tf
 
 from safetensors import safe_open
-from safetensors.tensorflow import load_file, save_file
+from safetensors.tensorflow import load, load_file, save, save_file
 
 
 def _load(f, tensors=None, prefix=""):
@@ -76,6 +76,12 @@ class SafeTestCase(unittest.TestCase):
         for k, v in weights.items():
             tv = data[k]
             self.assertTrue(tf.experimental.numpy.allclose(v, tv))
+
+    def test_load_bytes_bfloat16(self):
+        data = tf.cast(tf.range(-4, 4), tf.bfloat16)
+        reloaded = load(save({"test": data}))["test"]
+        self.assertEqual(reloaded.dtype, tf.bfloat16)
+        self.assertTrue(np.array_equal(reloaded.numpy(), data.numpy()))
 
     def test_deserialization_safe_open(self):
         weights = {}
