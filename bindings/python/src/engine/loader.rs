@@ -8,13 +8,13 @@
 //! caller (one at a time)
 //!   Feed::provide(dsts, stream)          the next spans' destinations, in plan
 //!                                        order, and an event on `stream`
-//! worker threads, transfer::work from the FileHandle to the Memory
+//! worker threads, transfer::work from the FileSource to the Memory
 //!   c = the Plan's next chunk            next entry of LoadPlan::chunks
 //!   Memory::wait_ready(c)                c's spans provided (condvar), then
 //!                                        the events of their batches
 //!   slab = SlabPool::acquire()           a pinned host slab from the shared
 //!                                        pool; waits for its previous copy
-//!   FileHandle::fill(c, slab)            one read per chunk
+//!   FileSource::fill(c, slab)            one read per chunk
 //!   Memory::drain -> CudaDevice::scatter one memcpyAsync per run of adjacent
 //!                                        destinations, on the device stream;
 //!                                        memcpy2DAsync for strided rows;
@@ -42,14 +42,32 @@ use std::{
 use super::{
     cuda::{CudaError, api},
     cuda_memory::{CudaDevice, MAX_DEVICES, pinned_pool},
-    file::FileHandle,
+    layout::load_plan,
     memory::{LoadPlan, Memory, Scatter, Span},
     pool::SlabPool,
-    transfer::{self, CHUNK_SIZE, Error, Plan, Sink},
+    transfer::{self, CHUNK_SIZE, Error, Fence, FileSource, Plan, Sink},
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use super::{memory::Host, pool::SLAB_SIZE};
 use safetensors::slice::StridedCopy;
+
+/// Device setup for a prefetch worker and its caller.
+pub(super) trait Prefetch: Scatter {
+    /// Record a fence for work queued on the stream that allocated a destination.
+    fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error>;
+
+    /// Prepare the calling thread to scatter.
+    fn enter(&self);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Prefetch for Host {
+    fn queued(&self, _stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        Ok(None)
+    }
+
+    fn enter(&self) {}
+}
 
 #[derive(Debug)]
 pub enum LoaderError {
@@ -118,8 +136,8 @@ impl From<std::io::Error> for LoaderError {
 }
 
 struct LoaderInner<D> {
-    source: FileHandle,
-    memory: Memory<Box<dyn Scatter>>,
+    source: FileSource,
+    memory: Memory<Box<dyn Prefetch>>,
     /// the plan's chunks as the workers claim them, and the first error
     transfer: Plan,
     /// per span, the owner of its destination; `None` until provided, and once
@@ -301,7 +319,7 @@ impl<D: Send + 'static> Loader<D> {
         if !(0..MAX_DEVICES as i32).contains(&device) {
             return Err(LoaderError::InvalidDevice(device));
         }
-        let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
+        let plan = load_plan(spans, strided_copies, in_file_offset, CHUNK_SIZE);
         let space = Box::new(CudaDevice::new(cuda_api, device)?);
         let pool = cuda_api.with_device(device, |_| pinned_pool(cuda_api))?;
         Self::start(file, direct, threads, plan, space, pool)
@@ -318,9 +336,9 @@ impl<D: Send + 'static> Loader<D> {
         spans: Vec<Span>,
         strided_copies: Vec<Option<Vec<StridedCopy>>>,
     ) -> Result<Self, LoaderError> {
-        let plan = LoadPlan::new(spans, strided_copies, in_file_offset, CHUNK_SIZE);
+        let plan = load_plan(spans, strided_copies, in_file_offset, CHUNK_SIZE);
         // no more slabs than the workers [`Self::start`] keeps
-        let slabs = threads.clamp(1, plan.file_chunks().len().max(1));
+        let slabs = threads.clamp(1, plan.chunk_count().max(1));
         let pool = SlabPool::host(slabs, SLAB_SIZE);
         Self::start(file, direct, threads, plan, Box::new(Host), pool)
     }
@@ -331,7 +349,7 @@ impl<D: Send + 'static> Loader<D> {
         direct: Option<bool>,
         threads: usize,
         plan: LoadPlan,
-        space: Box<dyn Scatter>,
+        space: Box<dyn Prefetch>,
         pool: Arc<SlabPool>,
     ) -> Result<Self, LoaderError> {
         let memory = Memory::new(plan, space);
@@ -339,7 +357,7 @@ impl<D: Send + 'static> Loader<D> {
         // avoid spawning too many threads when not needed, up to chunks.len()
         let threads = threads.clamp(1, chunks.len().max(1));
         let inner = Arc::new(LoaderInner {
-            source: FileHandle::new(file, direct, pool.aligned()),
+            source: FileSource::new(file, direct, pool.aligned()),
             transfer: Plan::new(chunks),
             owners: (0..memory.spans()).map(|_| Mutex::new(None)).collect(),
             memory,

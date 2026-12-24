@@ -2,10 +2,19 @@
 //! A sink can pull a chunk directly from the source or let the worker
 //! stage it in a buffer from a [`SlabPool`].
 
+mod file;
+pub mod memory;
 pub mod pool;
+mod read;
+
+pub use file::FileSource;
+#[cfg(target_os = "linux")]
+pub use file::write_file;
+pub use read::read;
 
 use std::{
     fmt::Display,
+    mem::MaybeUninit,
     num::NonZeroUsize,
     ops::Range,
     sync::{
@@ -25,8 +34,7 @@ pub enum Error {
     Io(std::io::Error),
     /// A source or sink failed
     Other(Box<dyn std::error::Error + Send + Sync>),
-    /// The transfer was already stopped. A worker exits without recording
-    /// a failure. Use [`Self::Io`] or [`Self::Other`] to report a new error.
+    /// The transfer stopped before completion. A worker failure takes precedence.
     Stopped,
 }
 
@@ -79,7 +87,7 @@ impl Staged {
 
     /// The bytes followed by zeros, `len` in all, if the slab holds them
     #[cfg(target_os = "linux")]
-    pub fn padded(&mut self, len: usize) -> Option<&[u8]> {
+    fn padded(&mut self, len: usize) -> Option<&[u8]> {
         let bytes = (self.file.end - self.file.start) as usize;
         let padded = self.slab.get_mut(self.head..self.head + len)?;
         padded[bytes.min(len)..].fill(0);
@@ -94,7 +102,8 @@ impl Staged {
 
 /// Where a transfer reads chunks from
 pub trait Source: Send + Sync {
-    /// Fills `slab` with the bytes of `file`.
+    /// Supplies every byte of `file`. The slab may still contain bytes from
+    /// a previous chunk.
     fn fill(&self, file: Range<u64>, slab: Slab) -> Result<Staged, Error>;
 
     /// A way to read bytes straight to where they go, when staging them in a
@@ -104,9 +113,24 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// Bytes read from an offset into memory the caller picks
-pub trait ReadAt: Sync {
+/// Reads bytes at an offset into memory the caller picks.
+///
+/// # Safety
+///
+/// [`Self::read_at_uninit`] must initialize the entire destination on success.
+/// Even on error or panic, it must never leave previously initialized
+/// bytes uninitialized. The default implementation guarantees both.
+pub unsafe trait ReadAt: Sync {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()>;
+
+    /// Fills the entire destination on success. Implementations that only
+    /// write to `dst` can skip the initialization needed by `read_at`.
+    fn read_at_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> std::io::Result<()> {
+        dst.fill(MaybeUninit::new(0));
+        // SAFETY: all bytes were initialized above.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        self.read_at(offset, dst)
+    }
 }
 
 /// Where a transfer writes chunks to
@@ -186,9 +210,12 @@ impl Plan {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Records `error` unless one is already, then stops.
+    /// Stops the plan and records the first failure. Cancellation alone
+    /// leaves [`Self::error`] empty.
     pub fn fail(&self, error: Error) {
-        let _ = self.error.set(error);
+        if !matches!(error, Error::Stopped) {
+            let _ = self.error.set(error);
+        }
         self.stop();
     }
 
@@ -217,20 +244,17 @@ pub fn work(plan: &Plan, from: &impl Source, to: &impl Sink, pool: &Arc<SlabPool
             }
             to.drain(from.fill(file.clone(), pool.acquire()?)?)
         });
-        match moved {
-            Ok(()) => {}
-            Err(Error::Stopped) => return,
-            Err(e) => {
-                plan.fail(e);
-                to.stop();
-                return;
-            }
+        if let Err(e) = moved {
+            plan.fail(e);
+            to.stop();
+            return;
         }
     }
 }
 
 /// Moves every chunk of `plan` from `from` to `to` on up to `threads` workers,
-/// and returns once they are done, with the first error.
+/// and returns once they are done, with the first failure or [`Error::Stopped`]
+/// if the transfer was cancelled.
 /// A sink that queues asynchronous copies must still wait for them before
 /// releasing the memory they use.
 pub fn transfer(
@@ -252,5 +276,8 @@ pub fn transfer(
             }
         }
     });
-    plan.error.into_inner().map_or(Ok(()), Err)
+    if plan.stopped() {
+        return Err(plan.error.into_inner().unwrap_or(Error::Stopped));
+    }
+    Ok(())
 }

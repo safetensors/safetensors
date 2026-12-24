@@ -197,15 +197,26 @@ impl Drop for Mover {
     }
 }
 
-/// `pread`s until `read` is whole.
-fn pread_all(read: &Read) -> io::Result<()> {
+/// Fills a possibly uninitialized destination, retrying short and interrupted reads.
+///
+/// # Safety
+///
+/// `fd` must stay open and `dst` must be exclusively writable for `len` bytes.
+unsafe fn pread_all(fd: RawFd, start: u64, dst: *mut u8, len: usize) -> io::Result<()> {
+    // Match FileExt's large file offsets even where off_t is 32 bits.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "hurd")))]
+    use libc::pread;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "hurd"))]
+    use libc::pread64 as pread;
+
     let mut got = 0;
-    while got < read.len {
-        let offset = libc::off_t::try_from(read.offset + got as u64)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: `Mover::submit` requires the destination valid for
-        // `read.len` bytes and the descriptor open
-        let n = unsafe { libc::pread(read.fd, read.dst.add(got).cast(), read.len - got, offset) };
+    while got < len {
+        let offset = start
+            .checked_add(got as u64)
+            .and_then(|n| n.try_into().ok())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: the caller keeps `fd` open and the remaining bytes writable.
+        let n = unsafe { pread(fd, dst.add(got).cast(), len - got, offset) };
         match n {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             n if n > 0 => got += n as usize,
