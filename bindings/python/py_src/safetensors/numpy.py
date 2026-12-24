@@ -11,6 +11,7 @@ from safetensors import (
     safe_open,
     serialize,
     serialize_file,
+    _reject_metadata_tensor_name,
 )
 
 
@@ -54,6 +55,7 @@ def save(
     byte_data = save(tensors)
     ```
     """
+    _reject_metadata_tensor_name(tensor_dict)
     serialized = serialize(_flatten(tensor_dict), metadata=metadata)
     result = bytes(serialized)
     return result
@@ -99,6 +101,7 @@ def save_file(
     save_file(tensors, "model.safetensors")
     ```
     """
+    _reject_metadata_tensor_name(tensor_dict)
     return serialize_file(
         _flatten(tensor_dict), filename, metadata=metadata, direct=direct
     )
