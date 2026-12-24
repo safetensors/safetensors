@@ -2014,10 +2014,14 @@ impl Open {
                     let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, &Framework::Pytorch)?;
                     let torch_uint8: Py<PyAny> =
                         get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
-                    let device: Py<PyAny> = self.device.clone().into_pyobject(py)?.into();
+                    // on the CPU first: the mapping is host memory, and a big-endian
+                    // machine swaps the bytes there
                     let kwargs = [
                         (intern!(py, "dtype"), torch_uint8),
-                        (intern!(py, "device"), device),
+                        (
+                            intern!(py, "device"),
+                            intern!(py, "cpu").clone().into_any().unbind(),
+                        ),
                     ]
                     .into_py_dict(py)?;
                     let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
@@ -2091,6 +2095,9 @@ impl Open {
                     }
 
                     tensor = tensor.getattr(intern!(py, "reshape"))?.call1((shape,))?;
+                    if self.device != Device::Cpu {
+                        tensor = tensor.call_method1(intern!(py, "to"), (self.device.clone(),))?;
+                    }
                     Ok(tensor.into_pyobject(py)?.into())
                 })
             }
