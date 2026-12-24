@@ -1,5 +1,5 @@
 use std::{
-    ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr, CString},
+    ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong, c_void},
     sync::OnceLock,
 };
 
@@ -8,6 +8,7 @@ pub type Event = *mut c_void;
 type Err = c_int;
 
 const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 const CUDA_EVENT_DISABLE_TIMING: c_uint = 0x2;
 const CUDA_STREAM_NON_BLOCKING: c_uint = 0x1;
 
@@ -21,9 +22,11 @@ macro_rules! cuda_fns {
                 Some(Self {
                     $( $name: {
                         let sym = CString::new(stringify!($name)).unwrap();
-                        let p = libc::dlsym(h, sym.as_ptr());
+                        // SAFETY: the caller supplies a live CUDA runtime handle.
+                        let p = unsafe { libc::dlsym(h, sym.as_ptr()) };
                         if p.is_null() { return None; }
-                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) -> Err>(p)
+                        // SAFETY: each entry declares the C signature of its named CUDA symbol.
+                        unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) -> Err>(p) }
                     },)+
                 })
             }
@@ -148,6 +151,26 @@ impl CudaApi {
                 src as *const c_void,
                 len,
                 CUDA_MEMCPY_HOST_TO_DEVICE,
+                s,
+            )
+        })
+    }
+
+    pub fn memcpy_d2h_async(
+        &self,
+        dst: *mut u8,
+        src: u64,
+        len: usize,
+        s: Stream,
+    ) -> Result<(), CudaError> {
+        // SAFETY: a runtime call, which validates the device address; the caller
+        // keeps `dst` valid for `len` bytes until the copy completes
+        self.check(unsafe {
+            (self.f.cudaMemcpyAsync)(
+                dst as *mut c_void,
+                src as *const c_void,
+                len,
+                CUDA_MEMCPY_DEVICE_TO_HOST,
                 s,
             )
         })
@@ -317,15 +340,18 @@ fn find_loaded_cudart() -> Option<CString> {
         _size: libc::size_t,
         found: *mut c_void,
     ) -> c_int {
-        let name = (*info).dlpi_name;
+        // SAFETY: dl_iterate_phdr supplies a valid info record for this callback.
+        let name = unsafe { (*info).dlpi_name };
         if name.is_null() {
             return 0;
         }
-        let name = CStr::from_ptr(name);
+        // SAFETY: the loader provides a NUL-terminated name valid during the callback.
+        let name = unsafe { CStr::from_ptr(name) };
         let file = name.to_bytes().rsplit(|&b| b == b'/').next().unwrap_or(&[]);
         // plain `libcudart.so.13` today; older wheels bundled `libcudart-<hash>.so.11.0`
         if file.starts_with(b"libcudart") && file.windows(3).any(|w| w == b".so") {
-            *(found as *mut Option<CString>) = Some(name.to_owned());
+            // SAFETY: found points to the caller's live Option<CString>.
+            unsafe { *(found as *mut Option<CString>) = Some(name.to_owned()) };
             return 1; // stop
         }
         0
@@ -400,7 +426,7 @@ pub fn api() -> Option<&'static CudaApi> {
 
 #[cfg(test)]
 mod test {
-    use super::{api, CudaApi};
+    use super::{CudaApi, api};
 
     fn cuda_or_skip() -> Option<&'static CudaApi> {
         // No framework in this process: map a runtime the way `import torch`

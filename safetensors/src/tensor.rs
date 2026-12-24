@@ -1,10 +1,11 @@
 //! Module Containing the most important structures
-use crate::lib::{BTreeMap, Cow, HashMap, String, ToString, Vec};
+use crate::lib::{BTreeMap, Cow, Entry, HashMap, String, ToString, Vec};
 use crate::slice::{InvalidSlice, SliceIterator, TensorIndexer};
 use core::fmt::Display;
 use core::ops::Range;
 use core::str::Utf8Error;
-use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 #[cfg(feature = "std")]
 use std::{io::Write, path::Path};
 
@@ -87,8 +88,14 @@ impl Display for SafeTensorError {
                 write!(f, ") can't be created from {n_bytes} bytes")
             }
             MetadataIncompleteBuffer => write!(f, "incomplete metadata, file not fully covered"),
-            ValidationOverflow => write!(f, "overflow computing buffer size from shape and/or element type"),
-            MisalignedSlice => write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid.")
+            ValidationOverflow => write!(
+                f,
+                "overflow computing buffer size from shape and/or element type"
+            ),
+            MisalignedSlice => write!(
+                f,
+                "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."
+            ),
         }
     }
 }
@@ -327,35 +334,32 @@ where
     V: View,
     I: IntoIterator<Item = (S, V)>,
 {
-    let (
-        PreparedData {
-            n,
-            header_bytes,
-            offset,
-            metadata,
-        },
-        _,
-    ) = prepare(data, data_info)?;
+    let (prepared, _) = prepare(data, data_info)?;
+    Ok(prepared.layout())
+}
 
-    let mut header = Vec::with_capacity(N_LEN + header_bytes.len());
-    header.extend(n.to_le_bytes());
-    header.extend(header_bytes);
+impl PreparedData {
+    fn layout(self) -> FileLayout {
+        let mut header = Vec::with_capacity(N_LEN + self.header_bytes.len());
+        header.extend(self.n.to_le_bytes());
+        header.extend(self.header_bytes);
 
-    let mut names = vec![String::new(); metadata.tensors.len()];
-    for (name, index) in metadata.index_map {
-        names[index] = name;
+        let mut names = vec![String::new(); self.metadata.tensors.len()];
+        for (name, index) in self.metadata.index_map {
+            names[index] = name;
+        }
+        let tensors = names
+            .into_iter()
+            .zip(self.metadata.tensors)
+            .map(|(name, info)| (name, info.data_offsets.0..info.data_offsets.1))
+            .collect();
+
+        FileLayout {
+            header,
+            tensors,
+            data_len: self.offset,
+        }
     }
-    let tensors = names
-        .into_iter()
-        .zip(metadata.tensors)
-        .map(|(name, info)| (name, info.data_offsets.0..info.data_offsets.1))
-        .collect();
-
-    Ok(FileLayout {
-        header,
-        tensors,
-        data_len: offset,
-    })
 }
 
 #[cfg(feature = "std")]
@@ -426,27 +430,24 @@ fn buffered_write_to_file<V: View>(
 /// Serialize to a regular file the dictionnary of tensors.
 /// Writing directly to file reduces the need to allocate the whole amount to
 /// memory.
+///
+/// Returns the [`FileLayout`] of the file written.
 #[cfg(feature = "std")]
 pub fn serialize_to_file<S, V, I>(
     data: I,
     data_info: Option<HashMap<String, String>>,
     filename: &std::path::Path,
-) -> Result<(), SafeTensorError>
+) -> Result<FileLayout, SafeTensorError>
 where
     S: AsRef<str> + Ord + Display,
     V: View,
     I: IntoIterator<Item = (S, V)>,
 {
-    let (
-        PreparedData {
-            n, header_bytes, ..
-        },
-        tensors,
-    ) = prepare(data, data_info)?;
+    let (prepared, tensors) = prepare(data, data_info)?;
 
-    buffered_write_to_file(filename, n, &header_bytes, &tensors)?;
+    buffered_write_to_file(filename, prepared.n, &prepared.header_bytes, &tensors)?;
 
-    Ok(())
+    Ok(prepared.layout())
 }
 
 /// A structure owning some metadata to lookup tensors on a shared `data`
@@ -608,20 +609,54 @@ pub struct Metadata {
     index_map: HashMap<String, usize>,
 }
 
-/// Helper struct used only for serialization and deserialization
-#[derive(Serialize, Deserialize)]
+/// Header fields as they appear in the file, before sorting tensors by offset.
+#[derive(Deserialize)]
 struct HashMetadata {
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "__metadata__")]
-    metadata: Option<HashMap<String, String>>,
+    metadata: Option<UniqueMap<String>>,
     #[serde(flatten)]
-    tensors: HashMap<String, TensorInfo>,
+    tensors: UniqueMap<TensorInfo>,
+}
+
+/// A header map that rejects duplicate keys during deserialization.
+struct UniqueMap<V>(HashMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self(HashMap::new()))
+    }
+}
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMap<V> {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("a map with unique keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(key) = map.next_key()? {
+            match self.0.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(map.next_value()?);
+                }
+                Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "duplicate key `{}`",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 impl TryFrom<HashMetadata> for Metadata {
     type Error = SafeTensorError;
     fn try_from(hashdata: HashMetadata) -> Result<Self, Self::Error> {
-        let (metadata, tensors) = (hashdata.metadata, hashdata.tensors);
+        let metadata = hashdata.metadata.map(|map| map.0);
+        let UniqueMap(tensors) = hashdata.tensors;
         let mut tensors: Vec<_> = tensors.into_iter().collect();
         // We need to sort by offsets
         // Previous versions might have a different ordering
@@ -829,7 +864,7 @@ impl<'data> TensorView<'data> {
         let n_elements: usize = shape.iter().product();
 
         let nbits = n_elements * dtype.bitsize();
-        if nbits % 8 != 0 {
+        if !nbits.is_multiple_of(8) {
             return Err(SafeTensorError::MisalignedSlice);
         }
         let size = nbits
@@ -1065,7 +1100,7 @@ mod tests {
                         // This cannot overflow because the size of
                         // the vector and elements are so small.
                         let bitlength: usize = shape.iter().product::<usize>() * dtype.bitsize();
-                        if bitlength % 8 != 0 {
+                        if !bitlength.is_multiple_of(8) {
                             return None;
                         }
                         let length = bitlength.div_ceil(8);
@@ -1353,7 +1388,7 @@ mod tests {
             .map(|(_, shape)| shape.iter().product::<usize>())
             .sum::<usize>()
             * dtype.bitsize();
-        if nbits % 8 != 0 {
+        if !nbits.is_multiple_of(8) {
             panic!("Misaligned slice");
         }
         let n = nbits
@@ -1523,11 +1558,7 @@ mod tests {
             );
         }
 
-        let metadata = HashMetadata {
-            metadata: None,
-            tensors,
-        };
-        let serialized = serde_json::to_string(&metadata).unwrap();
+        let serialized = serde_json::to_string(&tensors).unwrap();
         let serialized = serialized.as_bytes();
 
         let n = serialized.len();
@@ -1625,6 +1656,45 @@ mod tests {
             }
             _ => panic!("This should not be able to be deserialized"),
         }
+    }
+
+    fn assert_duplicate_header_key(header: &str, key: &str) {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        let error = SafeTensors::deserialize(&bytes).unwrap_err();
+        let SafeTensorError::InvalidHeaderDeserialization(source) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(
+            source
+                .to_string()
+                .contains(&format!("duplicate key `{key}`")),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_header_tensor_name() {
+        let tensor = r#"{"dtype":"U8","shape":[0],"data_offsets":[0,0]}"#;
+        let header = format!(r#"{{"a":{tensor},"b":{tensor},"\u0061":{tensor}}}"#);
+        assert_duplicate_header_key(&header, "a");
+    }
+
+    #[test]
+    fn test_duplicate_header_metadata_key() {
+        assert_duplicate_header_key(
+            r#"{"__metadata__":{"format":"pt","format":"np"}}"#,
+            "format",
+        );
+    }
+
+    #[test]
+    fn test_tensor_name_can_also_be_a_metadata_key() {
+        let header =
+            r#"{"__metadata__":{"a":"label"},"a":{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#;
+        let metadata: Metadata = serde_json::from_str(header).unwrap();
+        assert_eq!(metadata.offset_keys(), ["a"]);
+        assert_eq!(metadata.metadata().as_ref().unwrap()["a"], "label");
     }
 
     #[test]

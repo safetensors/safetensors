@@ -9,25 +9,25 @@ mod engine;
 
 use core::slice;
 use memmap2::{Mmap, MmapOptions};
+use pyo3::Bound as PyBound;
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{PyException, PyOSError};
 use pyo3::prelude::*;
 use pyo3::sync::{OnceLockExt, PyOnceLock};
 use pyo3::types::IntoPyDict;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyList, PySlice, PyTuple};
-use pyo3::Bound as PyBound;
-use pyo3::{intern, PyErr};
-use safetensors::slice::{slice_layout, InvalidSlice, TensorIndexer};
-use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
+use pyo3::{PyErr, intern};
 use safetensors::View;
+use safetensors::slice::{InvalidSlice, TensorIndexer, slice_layout};
+use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
@@ -58,11 +58,51 @@ static TORCH_MPS_DLPACK: OnceLock<bool> = OnceLock::new();
 /// (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
 /// little-endian order, as many bytes as `dtype` and `shape` take. The spec
 /// holds the buffer, which keeps the memory alive until the spec is dropped.
+///
+/// `TensorSpec.cuda` describes a tensor on a CUDA device: only
+/// `serialize_file`, on Linux, reads such a spec.
 #[pyclass(frozen)]
 struct TensorSpec {
     dtype: Dtype,
     shape: Vec<usize>,
-    data: PyUntypedBuffer,
+    data: Data,
+}
+
+/// Where a spec's bytes are
+enum Data {
+    Host(PyUntypedBuffer),
+    /// `len` bytes at `ptr` on a CUDA device, which `_owner` keeps alive
+    Cuda {
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        ptr: u64,
+        len: usize,
+        device: i32,
+        _owner: Py<PyAny>,
+    },
+}
+
+/// The header's dtype and shape for a framework's, and the bytes they take
+fn spec_layout(dtype: &str, mut shape: Vec<usize>) -> PyResult<(Dtype, Vec<usize>, usize)> {
+    let dtype = parse_dtype_str(dtype)?;
+    // F4 packs two elements per byte; the safetensors header records the
+    // logical element count, so double the last dim.
+    if dtype == Dtype::F4 && !shape.is_empty() {
+        let n = shape.len();
+        shape[n - 1] = shape[n - 1].checked_mul(2).ok_or_else(|| {
+            SafetensorError::new_err(format!(
+                "F4 last-dim {} doubled to logical shape overflows usize",
+                shape[n - 1]
+            ))
+        })?;
+    }
+    let len = shape
+        .iter()
+        .try_fold(dtype.bitsize(), |bits, dim| bits.checked_mul(*dim))
+        .ok_or_else(|| {
+            SafetensorError::new_err(format!("{dtype} of shape {shape:?} overflows usize"))
+        })?
+        .div_ceil(8);
+    Ok((dtype, shape, len))
 }
 
 #[pymethods]
@@ -70,34 +110,50 @@ impl TensorSpec {
     #[new]
     #[pyo3(signature = (*, dtype, shape, data))]
     fn new(dtype: &str, shape: Vec<usize>, data: &PyBound<'_, PyAny>) -> PyResult<Self> {
-        let dtype = parse_dtype_str(dtype)?;
-        let mut shape = shape;
-        // F4 packs two elements per byte; the safetensors header records the
-        // logical element count, so double the last dim.
-        if dtype == Dtype::F4 && !shape.is_empty() {
-            let n = shape.len();
-            shape[n - 1] = shape[n - 1].checked_mul(2).ok_or_else(|| {
-                SafetensorError::new_err(format!(
-                    "F4 last-dim {} doubled to logical shape overflows usize",
-                    shape[n - 1]
-                ))
-            })?;
-        }
+        let (dtype, shape, len) = spec_layout(dtype, shape)?;
         let data = PyUntypedBuffer::get(data)?;
         if !data.is_c_contiguous() {
             return Err(SafetensorError::new_err("data is not C-contiguous"));
         }
-        let expected = shape
-            .iter()
-            .try_fold(dtype.bitsize(), |bits, dim| bits.checked_mul(*dim))
-            .map(|bits| bits.div_ceil(8));
-        if expected != Some(data.len_bytes()) {
+        if data.len_bytes() != len {
             return Err(SafetensorError::new_err(format!(
                 "data is {} bytes, which {dtype} of shape {shape:?} is not",
                 data.len_bytes()
             )));
         }
-        Ok(Self { dtype, shape, data })
+        Ok(Self {
+            dtype,
+            shape,
+            data: Data::Host(data),
+        })
+    }
+
+    /// Describes a tensor on CUDA device `device`: `data_ptr` is the device
+    /// address of its bytes, as many as `dtype` and `shape` take, and the spec
+    /// holds `owner` to keep them alive.
+    ///
+    /// SAFETY: `data_ptr` is a raw device address. The caller must ensure it
+    /// is valid for as long as `owner` is alive.
+    #[staticmethod]
+    #[pyo3(signature = (*, dtype, shape, owner, data_ptr, device))]
+    fn cuda(
+        dtype: &str,
+        shape: Vec<usize>,
+        owner: Py<PyAny>,
+        data_ptr: u64,
+        device: i32,
+    ) -> PyResult<Self> {
+        let (dtype, shape, len) = spec_layout(dtype, shape)?;
+        Ok(Self {
+            dtype,
+            shape,
+            data: Data::Cuda {
+                ptr: data_ptr,
+                len,
+                device,
+                _owner: owner,
+            },
+        })
     }
 
     /// The tensor's dtype as its safetensors format code (e.g. `"F32"`, `"BF16"`,
@@ -119,16 +175,43 @@ impl TensorSpec {
     /// The length of the tensor's buffer in bytes.
     #[getter]
     fn data_len(&self) -> usize {
-        self.data.len_bytes()
+        match &self.data {
+            Data::Host(buffer) => buffer.len_bytes(),
+            Data::Cuda { len, .. } => *len,
+        }
+    }
+
+    /// The index of the CUDA device the tensor is on, `None` for host memory.
+    #[getter]
+    fn device(&self) -> Option<i32> {
+        match self.data {
+            Data::Host(_) => None,
+            Data::Cuda { device, .. } => Some(device),
+        }
     }
 
     fn __repr__(&self) -> String {
+        let device = match self.device() {
+            Some(d) => format!(", device={d}"),
+            None => String::new(),
+        };
         format!(
-            "TensorSpec(dtype='{}', shape={:?}, data_len={})",
+            "TensorSpec(dtype='{}', shape={:?}, data_len={}{device})",
             self.dtype(),
             self.shape,
             self.data_len()
         )
+    }
+}
+
+/// Fails on a spec in device memory, which only `serialize_file` on Linux reads.
+fn host_specs(tensor_dict: &HashMap<String, Py<TensorSpec>>) -> PyResult<()> {
+    match tensor_dict.iter().find(|(_, v)| v.get().device().is_some()) {
+        Some((name, _)) => Err(SafetensorError::new_err(format!(
+            "Error while serializing: {name} is in device memory, which only \
+             serialize_file on Linux reads"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -142,17 +225,19 @@ impl View for &TensorSpec {
     }
 
     fn data(&self) -> Cow<'_, [u8]> {
-        let len = self.data.len_bytes();
+        let Data::Host(buffer) = &self.data else {
+            panic!("device memory read as host memory")
+        };
+        let len = buffer.len_bytes();
         if len == 0 {
             return Cow::Borrowed(&[]);
         }
-        // SAFETY: the buffer `self` holds keeps `len` contiguous bytes alive at
-        // this address
-        Cow::Borrowed(unsafe { slice::from_raw_parts(self.data.buf_ptr() as *const u8, len) })
+        // SAFETY: `buffer` keeps `len` contiguous bytes alive at this address
+        Cow::Borrowed(unsafe { slice::from_raw_parts(buffer.buf_ptr() as *const u8, len) })
     }
 
     fn data_len(&self) -> usize {
-        self.data.len_bytes()
+        TensorSpec::data_len(self)
     }
 }
 
@@ -208,6 +293,7 @@ fn serialize<'b>(
     tensor_dict: HashMap<String, Py<TensorSpec>>,
     metadata: Option<HashMap<String, String>>,
 ) -> PyResult<PyBound<'b, PyBytes>> {
+    host_specs(&tensor_dict)?;
     let out = py
         .detach(|| {
             safetensors::tensor::serialize(
@@ -220,7 +306,59 @@ fn serialize<'b>(
     Ok(pybytes)
 }
 
+/// Threads that write a file in `serialize_file`
+#[cfg(target_os = "linux")]
+const SAVE_THREADS: usize = 16;
+
+/// Writes the file `serialize_to_file` writes, its header and tensor offsets
+/// from `file_layout`, the tensors' bytes from their buffers.
+#[cfg(target_os = "linux")]
+fn write_tensors(
+    tensor_dict: &HashMap<String, Py<TensorSpec>>,
+    metadata: Option<HashMap<String, String>>,
+    filename: &std::path::Path,
+    direct: Option<bool>,
+) -> Result<safetensors::tensor::FileLayout, String> {
+    let layout = safetensors::tensor::file_layout(
+        tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
+        metadata,
+    )
+    .map_err(|e| e.to_string())?;
+    let tensors: Vec<_> = layout
+        .tensors
+        .iter()
+        .map(|(name, range)| match &tensor_dict[name].get().data {
+            Data::Host(buffer) => (
+                range.clone(),
+                buffer.buf_ptr() as u64,
+                engine::Location::Host,
+            ),
+            Data::Cuda { ptr, device, .. } => {
+                (range.clone(), *ptr, engine::Location::Cuda(*device))
+            }
+        })
+        .collect();
+    let size = layout.header.len() + layout.data_len;
+    // SAFETY: each spec holds a buffer of `data_len` bytes, the length of its
+    // range, or vouches for as many at its device address (see `TensorSpec::cuda`)
+    unsafe {
+        engine::save(
+            filename,
+            &layout.header,
+            &tensors,
+            size,
+            SAVE_THREADS,
+            direct,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(layout)
+}
+
 /// Serializes raw data into file.
+///
+/// On Linux, a tensor on a CUDA device (`TensorSpec.cuda`) is read from the
+/// device: work that writes it must be complete before the call.
 ///
 /// Args:
 ///     tensor_dict (`Dict[str, TensorSpec]`):
@@ -230,28 +368,64 @@ fn serialize<'b>(
 ///         The name of the file to write into.
 ///     metadata (`Dict[str, str]`, *optional*):
 ///         The optional purely text annotations
+///     direct (`bool`, *optional*):
+///         Whether to write the file directly to the disk, bypassing the page
+///         cache. `None`, the default, does so for a file larger than 16 MiB;
+///         `True` for any file; `False` for none. Filesystems that do not
+///         support direct writes always go through the cache. Linux only.
 ///
 /// Returns:
-///     (`NoneType`):
-///         On success return None
+///     (`FileLayout`):
+///         Where the file holds each tensor
 #[pyfunction]
-#[pyo3(signature = (tensor_dict, filename, metadata=None))]
+#[pyo3(signature = (tensor_dict, filename, metadata=None, *, direct=None))]
 fn serialize_file(
     py: Python<'_>,
     tensor_dict: HashMap<String, Py<TensorSpec>>,
     filename: PathBuf,
     metadata: Option<HashMap<String, String>>,
-) -> PyResult<()> {
-    py.detach(|| {
-        safetensors::tensor::serialize_to_file(
+    direct: Option<bool>,
+) -> PyResult<FileLayout> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = direct;
+        host_specs(&tensor_dict)?;
+    }
+    let layout = py.detach(|| {
+        #[cfg(target_os = "linux")]
+        let written = write_tensors(&tensor_dict, metadata, &filename, direct);
+        #[cfg(not(target_os = "linux"))]
+        let written = safetensors::tensor::serialize_to_file(
             tensor_dict.iter().map(|(k, v)| (k.as_str(), v.get())),
             metadata,
             filename.as_path(),
         )
-        .map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
+        .map_err(|e| e.to_string());
+        written.map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
     })?;
+    let tensors = PyDict::new(py);
+    for (name, range) in layout.tensors {
+        let spec = tensor_dict[&name].get();
+        let meta = TensorMeta {
+            dtype: spec.dtype.to_string(),
+            shape: spec.shape.clone(),
+            data_offsets: (range.start, range.end),
+        };
+        tensors.set_item(name, meta)?;
+    }
+    Ok(FileLayout {
+        data_offset: layout.header.len(),
+        tensors: tensors.unbind(),
+    })
+}
 
-    Ok(())
+/// Where a file written by `serialize_file` holds its tensors.
+#[pyclass(frozen, get_all)]
+pub struct FileLayout {
+    /// Where the data section starts in the file
+    data_offset: usize,
+    /// Each tensor's header entry by name, in file order
+    tensors: Py<PyDict>,
 }
 
 /// Opens a safetensors lazily and returns tensors as asked
@@ -267,26 +441,17 @@ fn serialize_file(
 /// b"\0\0.." }), (...)]
 #[pyfunction]
 #[pyo3(signature = (bytes))]
-#[allow(clippy::type_complexity)]
-fn deserialize(py: Python, bytes: &[u8]) -> PyResult<Vec<(String, HashMap<String, Py<PyAny>>)>> {
+fn deserialize<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<PyBound<'py, PyList>> {
     let safetensor = SafeTensors::deserialize(bytes)
         .map_err(|e| SafetensorError::new_err(format!("Error while deserializing: {e}")))?;
 
-    let tensors = safetensor.tensors();
-    let mut items = Vec::with_capacity(tensors.len());
-
-    for (tensor_name, tensor) in tensors {
-        let pyshape: Py<PyAny> = PyList::new(py, tensor.shape().iter())?.into();
-        let pydtype: Py<PyAny> = tensor.dtype().to_string().into_pyobject(py)?.into();
-
-        let pydata: Py<PyAny> = PyByteArray::new(py, tensor.data()).into();
-
-        let map = HashMap::from([
-            ("shape".to_string(), pyshape),
-            ("dtype".to_string(), pydtype),
-            ("data".to_string(), pydata),
-        ]);
-        items.push((tensor_name, map));
+    let items = PyList::empty(py);
+    for (name, tensor) in safetensor.iter() {
+        let item = PyDict::new(py);
+        item.set_item(intern!(py, "shape"), PyList::new(py, tensor.shape())?)?;
+        item.set_item(intern!(py, "dtype"), tensor.dtype().to_string())?;
+        item.set_item(intern!(py, "data"), PyByteArray::new(py, tensor.data()))?;
+        items.append((name, item))?;
     }
     Ok(items)
 }
@@ -652,17 +817,51 @@ struct SpanMeta {
     name: String,
     dtype: Py<PyAny>,
     storage_shape: Vec<usize>,
+    /// the dtype in the file, for a tensor made from a Metal buffer
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    file_dtype: Dtype,
 }
 
-/// The tensors of one file loading to a CUDA device in the background, see
-/// [`safe_open::prefetch`]. Each tensor is handed out once, by [`Self::take`] or
-/// by iterating. Tensors are allocated by torch on the CUDA stream current at
-/// `prefetch`, so torch accounts for them and frees each one when dropped;
-/// tensors not taken are released at `close`.
+/// Where a loader's tensors live
+#[derive(Clone, Copy)]
+enum Place {
+    Cuda(i32),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Mps,
+}
+
+impl Place {
+    /// The CUDA device: its tensors are allocated and handed out on streams.
+    fn cuda(self) -> Option<i32> {
+        match self {
+            Self::Cuda(device) => Some(device),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Mps => None,
+        }
+    }
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cuda(device) => write!(f, "cuda:{device}"),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Mps => f.write_str("mps"),
+        }
+    }
+}
+
+/// The tensors of one file loading to a CUDA or MPS device in the background,
+/// see [`safe_open::prefetch`]. Each tensor is handed out once, by [`Self::take`]
+/// or by iterating; tensors not taken are released at `close`.
 ///
-/// Tensors are ready on any stream when handed out. Their memory is kept for the
-/// stream current at hand-out too; reading one on yet another stream needs
-/// `record_stream`, as for any torch tensor.
+/// On CUDA, tensors are allocated by torch on the stream current at `prefetch`,
+/// so torch accounts for them and frees each one when dropped. They are ready on
+/// any stream when handed out. Their memory is kept for the stream current at
+/// hand-out too; reading one on yet another stream needs `record_stream`, as for
+/// any torch tensor.
+///
+/// On MPS, each tensor wraps a Metal buffer allocated here, as `get_tensor` does.
 #[pyclass(frozen)]
 pub struct PrefetchLoader {
     loader: Loader<Py<PyAny>>,
@@ -670,14 +869,23 @@ pub struct PrefetchLoader {
     names: Vec<String>,
     /// tensor name -> span index
     index_map: HashMap<String, usize>,
-    device: i32,
-    /// the stream torch allocated the tensors on
+    place: Place,
+    /// the stream torch allocated the tensors on, on CUDA
     alloc_stream: u64,
     background: Arc<Background>,
 }
 
 /// Reader threads of the loader `get_tensors` loads to a CUDA device with
 const GET_TENSORS_THREADS: usize = 16;
+
+/// Reader threads of `get_tensors` on the CPU with the `pread` backend
+#[cfg(all(unix, target_endian = "little"))]
+const CPU_READ_THREADS: usize = 16;
+
+/// The data section above which `get_tensors` reads the file in parallel to the
+/// CPU: below, one tensor after the other is as fast
+#[cfg(all(unix, target_endian = "little"))]
+const PARALLEL_READ_MIN: usize = 2 << 20;
 
 /// Bytes of the plan torch allocates ahead of the read schedule
 const ALLOC_AHEAD: usize = 1 << 30;
@@ -723,6 +931,17 @@ fn current_stream<'py>(py: Python<'py>, device: i32) -> PyResult<(PyBound<'py, P
     Ok((stream, raw))
 }
 
+/// [`current_stream`] where `place` has streams.
+fn place_stream<'py>(
+    py: Python<'py>,
+    place: Place,
+) -> PyResult<Option<(PyBound<'py, PyAny>, u64)>> {
+    place
+        .cuda()
+        .map(|device| current_stream(py, device))
+        .transpose()
+}
+
 /// A tensor torch could not allocate: `reason` names it, `cause` is torch's error.
 struct AllocFailure {
     reason: String,
@@ -748,11 +967,11 @@ struct Allocation {
     /// off after the first warm-up that fails
     warming: bool,
     next: usize,
-    device: i32,
+    place: Place,
 }
 
 impl Allocation {
-    fn new(metas: Vec<SpanMeta>, sizes: Vec<usize>, piece: usize, device: i32) -> Self {
+    fn new(metas: Vec<SpanMeta>, sizes: Vec<usize>, piece: usize, place: Place) -> Self {
         let before = std::iter::once(0)
             .chain(sizes.iter().scan(0, |sum, &n| {
                 *sum += n;
@@ -792,7 +1011,7 @@ impl Allocation {
             warm,
             warming: true,
             next: 0,
-            device,
+            place,
         }
     }
 
@@ -800,8 +1019,8 @@ impl Allocation {
         self.next == self.sizes.len()
     }
 
-    /// Allocates the next tensors, on the current stream, until the first `target`
-    /// planned bytes have a destination or the batch is full.
+    /// Allocates the next tensors, on the current stream where there is one, until
+    /// the first `target` planned bytes have a destination or the batch is full.
     fn batch(
         &mut self,
         py: Python<'_>,
@@ -811,13 +1030,20 @@ impl Allocation {
             reason: "torch is not imported".into(),
             cause,
         })?;
+        let place = self.place;
         // one device object for the batch: torch parses a device string at every call
-        let kwargs = torch
-            .getattr(intern!(py, "device"))
-            .and_then(|device| device.call1(("cuda", self.device)))
-            .and_then(|device| [(intern!(py, "device"), device)].into_py_dict(py))
-            .map_err(|cause| AllocFailure {
-                reason: format!("cannot allocate on cuda:{}: {cause}", self.device),
+        let cuda = place
+            .cuda()
+            .map(|device| {
+                let kwargs = torch
+                    .getattr(intern!(py, "device"))?
+                    .call1(("cuda", device))
+                    .and_then(|device| [(intern!(py, "device"), device)].into_py_dict(py))?;
+                Ok((device, kwargs))
+            })
+            .transpose()
+            .map_err(|cause: PyErr| AllocFailure {
+                reason: format!("cannot allocate on {place}: {cause}"),
                 cause,
             })?;
         let mut dsts = Vec::new();
@@ -829,46 +1055,54 @@ impl Allocation {
         {
             let i = self.next;
             let (meta, size) = (&self.metas[i], self.sizes[i]);
-            if self.warming && self.warm[i] > 0 {
-                // best effort: the tensors may still fit without it. Not past the free
-                // memory: torch would flush the caller's cache to retry
-                let free = || -> PyResult<usize> {
-                    let cuda = torch.getattr(intern!(py, "cuda"))?;
-                    cuda.call_method1(intern!(py, "mem_get_info"), (self.device,))?
-                        .get_item(0)?
-                        .extract()
-                };
-                if free().is_ok_and(|free| free >= self.warm[i]) {
-                    self.warming = get_pydtype(torch, Dtype::U8, false)
-                        .and_then(|uint8| {
-                            torch_empty_cuda(py, torch, &uint8, &[self.warm[i]], &kwargs)
-                        })
-                        .is_ok();
+            let tensor = match &cuda {
+                Some((device, kwargs)) => {
+                    if self.warming && self.warm[i] > 0 {
+                        // best effort: the tensors may still fit without it. Not past the
+                        // free memory: torch would flush the caller's cache to retry
+                        let free = || -> PyResult<usize> {
+                            let cuda = torch.getattr(intern!(py, "cuda"))?;
+                            cuda.call_method1(intern!(py, "mem_get_info"), (*device,))?
+                                .get_item(0)?
+                                .extract()
+                        };
+                        if free().is_ok_and(|free| free >= self.warm[i]) {
+                            self.warming = get_pydtype(torch, Dtype::U8, &Framework::Pytorch)
+                                .and_then(|uint8| {
+                                    torch_empty_cuda(py, torch, &uint8, &[self.warm[i]], kwargs)
+                                })
+                                .is_ok();
+                        }
+                    }
+                    (|| -> PyResult<(u64, Py<PyAny>)> {
+                        let tensor =
+                            torch_empty_cuda(py, torch, &meta.dtype, &meta.storage_shape, kwargs)?;
+                        let tensor = tensor.bind(py);
+                        let nbytes: usize = tensor.getattr(intern!(py, "nbytes"))?.extract()?;
+                        if nbytes != size {
+                            return Err(SafetensorError::new_err(format!(
+                                "torch allocated {nbytes} bytes for {size} bytes of data"
+                            )));
+                        }
+                        let ptr: u64 = tensor.call_method0(intern!(py, "data_ptr"))?.extract()?;
+                        Ok((ptr, tensor.clone().unbind()))
+                    })()
                 }
-            }
-            let tensor = (|| -> PyResult<(u64, Py<PyAny>)> {
-                let tensor =
-                    torch_empty_cuda(py, torch, &meta.dtype, &meta.storage_shape, &kwargs)?;
-                let tensor = tensor.bind(py);
-                let nbytes: usize = tensor.getattr(intern!(py, "nbytes"))?.extract()?;
-                if nbytes != size {
-                    return Err(SafetensorError::new_err(format!(
-                        "torch allocated {nbytes} bytes for {size} bytes of data"
-                    )));
-                }
-                let ptr: u64 = tensor.call_method0(intern!(py, "data_ptr"))?.extract()?;
-                Ok((ptr, tensor.clone().unbind()))
-            })();
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                None => mps_empty(py, meta, size),
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                None => unreachable!("every place but mps is a cuda device"),
+            };
             match tensor {
                 Ok(dst) => dsts.push(dst),
                 Err(cause) => {
                     return Err(AllocFailure {
                         reason: format!(
-                            "cannot allocate {} ({size} bytes) on cuda:{}: {cause}",
-                            meta.name, self.device
+                            "cannot allocate {} ({size} bytes) on {place}: {cause}",
+                            meta.name
                         ),
                         cause,
-                    })
+                    });
                 }
             }
             self.next += 1;
@@ -883,8 +1117,8 @@ struct Background {
     stop: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
     feed: Feed<Py<PyAny>>,
-    /// the stream current at `prefetch`, made current in the allocator thread
-    stream: Py<PyAny>,
+    /// the CUDA stream current at `prefetch`, made current in the allocator thread
+    stream: Option<Py<PyAny>>,
     stream_raw: u64,
     /// torch's error, when the allocator thread failed to allocate
     error: OnceLock<PyErr>,
@@ -994,13 +1228,13 @@ fn allocate_ahead(background: Arc<Background>, mut alloc: Allocation) {
             if bg.stop.load(Ordering::Acquire) {
                 return false;
             }
-            if !entered {
+            if let (false, Some(stream)) = (entered, &bg.stream) {
                 // the current stream is per thread
                 entered = true;
                 let set = get_module(py, &TORCH_MODULE).and_then(|torch| {
                     torch
                         .getattr(intern!(py, "cuda"))?
-                        .call_method1(intern!(py, "set_stream"), (bg.stream.bind(py),))
+                        .call_method1(intern!(py, "set_stream"), (stream.bind(py),))
                 });
                 if let Err(cause) = set {
                     let reason = format!("cannot enter the allocating stream: {cause}");
@@ -1049,17 +1283,21 @@ impl Drop for Exited<'_> {
     }
 }
 
-/// Hands `tensor` out on the consumer's current stream, resolved before the take
-/// so it can't fail with the tensor in hand: when that isn't the allocating
-/// stream, torch must not reuse its memory before that stream is done with it.
+/// Hands `tensor` out on the consumer's current stream, if its device has any,
+/// resolved before the take so it can't fail with the tensor in hand: when that
+/// isn't the allocating stream, torch must not reuse its memory before that
+/// stream is done with it.
 fn hand_out(
     py: Python<'_>,
     tensor: Py<PyAny>,
-    (current, raw): (PyBound<'_, PyAny>, u64),
+    current: Option<(PyBound<'_, PyAny>, u64)>,
     alloc_stream: u64,
 ) -> PyResult<Py<PyAny>> {
-    if raw != alloc_stream {
-        tensor.call_method1(py, intern!(py, "record_stream"), (current,))?;
+    match current {
+        Some((current, raw)) if raw != alloc_stream => {
+            tensor.call_method1(py, intern!(py, "record_stream"), (current,))?;
+        }
+        _ => {}
     }
     Ok(tensor)
 }
@@ -1084,7 +1322,7 @@ impl PrefetchLoader {
         let &idx = self.index_map.get(name).ok_or_else(|| {
             SafetensorError::new_err(format!("tensor {name} is not in the prefetch plan"))
         })?;
-        let current = current_stream(py, self.device)?;
+        let current = place_stream(py, self.place)?;
         let taken = py.detach(|| self.loader.take_tensor(idx));
         let tensor = taken.map_err(|e| self.background.error(py, &e, format!("{name}: {e}")))?;
         hand_out(py, tensor, current, self.alloc_stream)
@@ -1098,7 +1336,7 @@ impl PrefetchLoader {
         TensorStream {
             iter,
             names,
-            device: slf.device,
+            place: slf.place,
             alloc_stream: slf.alloc_stream,
             background: slf.background.clone(),
             _keepalive: Some(Py::from(slf).into_any()),
@@ -1330,8 +1568,8 @@ impl Open {
     ///     (`List[str]`):
     ///         The name of the tensors contained in that file
     pub fn keys(&self) -> PyResult<Vec<String>> {
-        let mut keys: Vec<String> = self.metadata.tensors().keys().cloned().collect();
-        keys.sort();
+        let mut keys: Vec<String> = self.metadata.tensors().into_keys().collect();
+        keys.sort_unstable();
         Ok(keys)
     }
 
@@ -1360,12 +1598,26 @@ impl Open {
         }
 
         let device = device.unwrap_or_else(|| self.device.clone());
-        let device_idx = match device {
-            Device::Cuda(index) | Device::Anonymous(index) => index as i32,
+        let place = match device {
+            Device::Cuda(index) | Device::Anonymous(index) => Place::Cuda(index as i32),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Device::Mps if torch_supports_mps_dlpack() => Place::Mps,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Device::Mps => {
+                return Err(SafetensorError::new_err(
+                    "prefetch loads to mps with torch 2.9 or later",
+                ));
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Device::Mps => {
+                return Err(SafetensorError::new_err(
+                    "prefetch loads to mps on Apple silicon only",
+                ));
+            }
             other => {
                 return Err(SafetensorError::new_err(format!(
-                    "prefetch loads to cuda devices, not {other}"
-                )))
+                    "prefetch loads to cuda and mps devices, not {other}"
+                )));
             }
         };
         let slices = match plan {
@@ -1375,7 +1627,7 @@ impl Open {
 
         let torch = get_module(py, &TORCH_MODULE)?;
         let mut spans = Vec::new();
-        let mut gathers = Vec::new();
+        let mut strided_copies = Vec::new();
         let mut sizes = Vec::new();
         let mut metas = Vec::new();
         let mut index_map = HashMap::new();
@@ -1394,16 +1646,23 @@ impl Open {
 
             // before anything is allocated: F6 has no torch dtype, and older torch
             // lacks the newest ones
-            let dtype = get_pydtype(torch, info.dtype, false).map_err(|_| {
+            let dtype = get_pydtype(torch, info.dtype, &Framework::Pytorch).map_err(|_| {
                 SafetensorError::new_err(format!(
                     "prefetch cannot hand out dtype {:?}: torch has no matching dtype",
                     info.dtype
                 ))
             })?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if matches!(place, Place::Mps) && !dlpack::torch_mps_compatible(info.dtype) {
+                return Err(SafetensorError::new_err(format!(
+                    "prefetch cannot hand out dtype {:?} on mps",
+                    info.dtype
+                )));
+            }
 
             let (start, end) = info.data_offsets;
-            let (read, shape, gather) = if indexers.is_empty() {
-                (0..end - start, info.shape.clone(), None)
+            let (read, shape, size, strided) = if indexers.is_empty() {
+                (0..end - start, info.shape.clone(), end - start, None)
             } else {
                 let layout = slice_layout(info.dtype, &info.shape, indexers).map_err(|e| {
                     SafetensorError::new_err(match e {
@@ -1418,19 +1677,23 @@ impl Open {
                         e => format!("invalid prefetch plan slice for {name}: {e}"),
                     })
                 })?;
-                (layout.read, layout.shape, layout.gather)
+                let size = layout.len();
+                let strided = (size != layout.read.len()).then_some(layout.copies);
+                (layout.read, layout.shape, size, strided)
             };
             index_map.insert(name.clone(), spans.len());
             spans.push(Span {
                 start: start + read.start,
                 end: start + read.end,
             });
-            sizes.push(gather.as_ref().map_or(read.len(), |g| g.len));
-            gathers.push(gather);
+            sizes.push(size);
+            strided_copies.push(strided);
             metas.push(SpanMeta {
                 name,
                 dtype,
                 storage_shape: torch_storage_shape(info.dtype, &shape)?,
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                file_dtype: info.dtype,
             });
         }
 
@@ -1438,23 +1701,36 @@ impl Open {
             return Err(SafetensorError::new_err("prefetch plan selects no tensors"));
         }
 
-        // torch allocates the tensors on the stream current here, as the load advances:
-        // the first [`ALLOC_AHEAD`] bytes now, a batch at a time so the workers start on
-        // the first, the rest from the allocator thread
+        // the tensors are allocated as the load advances, on the stream current here
+        // where there is one: the first [`ALLOC_AHEAD`] bytes now, a batch at a time so
+        // the workers start on the first, the rest from the allocator thread
         let names: Vec<String> = metas.iter().map(|m| m.name.clone()).collect();
-        let loader = Loader::load(
-            self.file.clone(),
-            direct,
-            self.offset,
-            device_idx,
-            threads,
-            spans,
-            gathers,
-        )?;
+        let file = self.file.clone();
+        let loader = match place {
+            Place::Cuda(device) => Loader::load(
+                file,
+                direct,
+                self.offset,
+                device,
+                threads,
+                spans,
+                strided_copies,
+            )?,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Place::Mps => {
+                Loader::load_host(file, direct, self.offset, threads, spans, strided_copies)?
+            }
+        };
         let started = (|| -> PyResult<_> {
-            let (stream, stream_raw) = current_stream(py, device_idx)?;
-            let piece = warm_piece(get_module(py, &TORCH_MODULE)?, device_idx);
-            let mut alloc = Allocation::new(metas, sizes, piece, device_idx);
+            let (stream, stream_raw, piece) = match place.cuda() {
+                Some(device) => {
+                    let (stream, raw) = current_stream(py, device)?;
+                    let piece = warm_piece(get_module(py, &TORCH_MODULE)?, device);
+                    (Some(stream.unbind()), raw, piece)
+                }
+                None => (None, 0, 0),
+            };
+            let mut alloc = Allocation::new(metas, sizes, piece, place);
             let feed = loader.feed();
             while !alloc.done() && alloc.before[alloc.next] < ALLOC_AHEAD {
                 let dsts = alloc.batch(py, ALLOC_AHEAD).map_err(|f| f.into_pyerr(py))?;
@@ -1472,7 +1748,7 @@ impl Open {
                 stop: AtomicBool::new(false),
                 thread: Mutex::new(None),
                 feed,
-                stream: stream.unbind(),
+                stream,
                 stream_raw,
                 error: OnceLock::new(),
                 exited: Mutex::new(alloc.done()),
@@ -1512,7 +1788,7 @@ impl Open {
             loader,
             names,
             index_map,
-            device: device_idx,
+            place,
             alloc_stream,
             background,
         })
@@ -1626,10 +1902,8 @@ impl Open {
         // but the destination + transfer step are identical.
         // TODO: investigate the equivalent for Paddle + GPU using
         // `paddle.empty(..., pin_memory=True)` once we have hardware to test.
-        if self.framework == Framework::Pytorch {
-            if let Device::Cuda(_) = self.device {
-                return self.get_tensor_pinned_cuda(name, info);
-            }
+        if self.framework == Framework::Pytorch && matches!(self.device, Device::Cuda(_)) {
+            return self.get_tensor_pinned_cuda(name, info);
         }
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1665,15 +1939,16 @@ impl Open {
                     } else {
                         info.dtype
                     };
-                    let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
-                    let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, false)?;
+                    let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
+                    let paddle_uint8: Py<PyAny> =
+                        get_pydtype(paddle, Dtype::U8, &Framework::Paddle)?;
                     let mut shape = info.shape.to_vec();
                     if cur_type == Dtype::F4 {
                         let n = shape.len();
                         if shape[n - 1] % 2 != 0 {
                             return Err(SafetensorError::new_err(format!(
-                        "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
-                                )));
+                                "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
+                            )));
                         }
                         shape[n - 1] /= 2;
                     }
@@ -1713,7 +1988,8 @@ impl Open {
                         };
                         if let Some(intermediary_dtype) = intermediary_dtype {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(paddle, intermediary_dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(paddle, intermediary_dtype, &Framework::Paddle)?;
                             tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                         }
                         let numpy = tensor
@@ -1724,7 +2000,8 @@ impl Open {
                         tensor = paddle.getattr(intern!(py, "to_tensor"))?.call1((numpy,))?;
                         if intermediary_dtype.is_some() {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(paddle, cur_type, &Framework::Paddle)?;
                             tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                         }
                     }
@@ -1749,8 +2026,9 @@ impl Open {
             Storage::Torch(storage) => {
                 Python::attach(|py| -> PyResult<Py<PyAny>> {
                     let torch = get_module(py, &TORCH_MODULE)?;
-                    let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, false)?;
-                    let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
+                    let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, &Framework::Pytorch)?;
+                    let torch_uint8: Py<PyAny> =
+                        get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
                     let device: Py<PyAny> = self.device.clone().into_pyobject(py)?.into();
                     let kwargs = [
                         (intern!(py, "dtype"), torch_uint8),
@@ -1763,8 +2041,8 @@ impl Open {
                         let n = shape.len();
                         if shape[n - 1] % 2 != 0 {
                             return Err(SafetensorError::new_err(format!(
-                    "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
-                )));
+                                "f4_x2 dtype requires that the last dim be divisible by 2 in torch: got {shape:?}",
+                            )));
                         }
                         shape[n - 1] /= 2;
                     }
@@ -1803,7 +2081,8 @@ impl Open {
                         };
                         if let Some(intermediary_dtype) = intermediary_dtype {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(torch, intermediary_dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(torch, intermediary_dtype, &Framework::Pytorch)?;
                             let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                             tensor = tensor
                                 .getattr(intern!(py, "view"))?
@@ -1817,7 +2096,8 @@ impl Open {
                         tensor = torch.getattr(intern!(py, "from_numpy"))?.call1((numpy,))?;
                         if intermediary_dtype.is_some() {
                             // Reinterpret to f16 for numpy compatibility.
-                            let dtype: Py<PyAny> = get_pydtype(torch, info.dtype, false)?;
+                            let dtype: Py<PyAny> =
+                                get_pydtype(torch, info.dtype, &Framework::Pytorch)?;
                             let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                             tensor = tensor
                                 .getattr(intern!(py, "view"))?
@@ -1995,36 +2275,42 @@ impl Open {
 
     /// Returns every tensor in the file as a `{name: Tensor}` dict.
     ///
-    /// Default behavior is a sequential loop over `get_tensor`. Pytorch on
-    /// Apple-silicon MPS with the `pread` backend instead bulk-allocates
-    /// Shared `MTLBuffer`s, parallel-`pread`s into them, and hands them to
-    /// torch via DLPack (1x model memory, the MTLBuffer is the destination).
-    /// The `mmap` backend uses the sequential loop, reading through the mmap.
-    /// Pytorch on a CUDA device loads through [`Open::prefetch`] when a CUDA
-    /// runtime is loaded.
+    /// Default behavior is a sequential loop over `get_tensor`. Pytorch loads
+    /// through [`Open::prefetch`] on a CUDA device when a CUDA runtime is loaded,
+    /// and on MPS when torch takes Metal buffers and the file's dtypes.
+    /// [`Self::get_tensors_read_cpu`] reads a file larger than
+    /// [`PARALLEL_READ_MIN`] in parallel: for Pytorch on the CPU with the `pread`
+    /// backend and for numpy, on Linux and macOS; for MLX, on macOS.
     pub fn get_tensors(&self) -> PyResult<Py<PyDict>> {
-        // The bulk parallel-pread path is gated on the `pread` backend so the
-        // `backend` choice is honored: `mmap` falls through to the per-tensor
-        // loop below, which reads through the mmap via `get_tensor_mps`.
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if self.device == Device::Mps
-            && self.framework == Framework::Pytorch
-            && torch_supports_mps_dlpack()
-            && self
-                .metadata
-                .tensors()
-                .values()
-                .all(|info| dlpack::torch_mps_compatible(info.dtype))
-        {
-            if let Storage::Pread(file) = self.storage.as_ref() {
-                return self.get_tensors_mps(file);
+        #[cfg(all(unix, target_endian = "little"))]
+        if self.device == Device::Cpu && self.metadata.data_len() > PARALLEL_READ_MIN {
+            let parallel = match self.framework {
+                // the mmap backend hands out views of the mapping
+                Framework::Pytorch => matches!(self.storage.as_ref(), Storage::Pread(_)),
+                Framework::Numpy => true,
+                // only on macOS is an MLX array always in host memory
+                Framework::Mlx => cfg!(target_os = "macos"),
+                _ => false,
+            };
+            if parallel && let Some(tensors) = self.get_tensors_read_cpu()? {
+                return Ok(tensors);
             }
         }
 
-        if self.framework == Framework::Pytorch
-            && matches!(self.device, Device::Cuda(_))
-            && crate::engine::available()
-        {
+        let prefetched = match self.device {
+            Device::Cuda(_) => crate::engine::available(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Device::Mps => {
+                torch_supports_mps_dlpack()
+                    && self
+                        .metadata
+                        .tensors()
+                        .values()
+                        .all(|info| dlpack::torch_mps_compatible(info.dtype))
+            }
+            _ => false,
+        };
+        if self.framework == Framework::Pytorch && prefetched {
             return Python::attach(|py| -> PyResult<Py<PyDict>> {
                 let loader = self.prefetch(py, None, None, GET_TENSORS_THREADS, None)?;
                 let dict = PyDict::new(py);
@@ -2045,52 +2331,95 @@ impl Open {
         })
     }
 
-    /// Bulk-allocates Shared-mode `MTLBuffer`s, parallel-`pread`s straight
-    /// into each buffer's host-coherent contents pointer, then DLPack-hands
-    /// the buffers off to the framework. `file` is the `pread` backend's fd
-    /// (already `F_NOCACHE`d); the caller selects this path only for `Pread`.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn get_tensors_mps(&self, file: &File) -> PyResult<Py<PyDict>> {
-        let keys = self.metadata.offset_keys();
-        let mut bufs: Vec<crate::metal::MTLBuffer> = Vec::with_capacity(keys.len());
-        let mut jobs: Vec<PreadJob> = Vec::with_capacity(keys.len());
-        let mut metas: Vec<(String, Dtype, Vec<usize>)> = Vec::with_capacity(keys.len());
-
-        for name in &keys {
-            let info = self.metadata.info(name).ok_or_else(|| {
-                SafetensorError::new_err(format!("Missing tensor info for {name}"))
-            })?;
-            let (begin, end) = info.data_offsets;
-            let nbytes = end - begin;
-            metas.push((name.clone(), info.dtype, info.shape.clone()));
-
-            let buf = crate::metal::MTLBuffer::alloc_shared(nbytes).map_err(|e| {
-                SafetensorError::new_err(format!("MTLBuffer alloc for {name}: {e}"))
-            })?;
-            if nbytes > 0 {
-                jobs.push(PreadJob {
-                    name: name.clone(),
-                    file_offset: (self.offset + begin) as u64,
-                    nbytes,
-                    write_ptr: buf.contents_ptr() as usize,
-                });
+    /// Allocates every tensor with the framework, then reads the file into them
+    /// in parallel. `None` when a dtype needs the per-tensor path: `F4`, or one
+    /// the framework lacks.
+    #[cfg(all(unix, target_endian = "little"))]
+    fn get_tensors_read_cpu(&self) -> PyResult<Option<Py<PyDict>>> {
+        Python::attach(|py| {
+            // MLX has no uninitialized array
+            let (module, new) = match self.framework {
+                Framework::Pytorch => (get_module(py, &TORCH_MODULE)?.clone(), "empty"),
+                Framework::Mlx => (PyModule::import(py, intern!(py, "mlx.core"))?, "zeros"),
+                _ => (get_module(py, &NUMPY_MODULE)?.clone(), "empty"),
+            };
+            let mut infos = Vec::new();
+            for name in self.metadata.offset_keys() {
+                let info = self.metadata.info(&name).ok_or_else(|| {
+                    SafetensorError::new_err(format!("File does not contain tensor {name}"))
+                })?;
+                match get_pydtype(&module, info.dtype, &self.framework) {
+                    Ok(dtype) if info.dtype != Dtype::F4 => infos.push((name, info, dtype)),
+                    _ => return Ok(None),
+                }
             }
-            bufs.push(buf);
-        }
-
-        Python::attach(|py| -> PyResult<Py<PyDict>> {
-            if let Err((name, e)) = parallel_pread(py, file, &jobs) {
-                return Err(SafetensorError::new_err(format!(
-                    "pread failed for tensor {name}: {e}"
-                )));
-            }
-
             let dict = PyDict::new(py);
-            for ((name, dtype, shape), buf) in metas.into_iter().zip(bufs) {
-                let tensor = mps_tensor_from_buf(py, &self.framework, dtype, &shape, buf)?;
-                dict.set_item(&name, tensor)?;
+            let mut arrays = Vec::with_capacity(infos.len());
+            for (name, info, dtype) in infos {
+                let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+                if self.framework == Framework::Mlx {
+                    // on the GPU, MLX before 0.31.2 aborts if another thread evaluates at the same time
+                    kwargs.set_item(intern!(py, "stream"), module.getattr(intern!(py, "cpu"))?)?;
+                } else if self.framework == Framework::Pytorch {
+                    // The parallel reader needs host memory regardless of torch's default device.
+                    kwargs.set_item(intern!(py, "device"), intern!(py, "cpu"))?;
+                }
+                let shape = info.shape.clone();
+                let tensor = module.call_method(new, (shape,), Some(&kwargs))?;
+                dict.set_item(name, &tensor)?;
+                arrays.push((info.data_offsets, tensor));
             }
-            Ok(dict.into())
+            if self.framework == Framework::Mlx {
+                // MLX arrays are lazy: one evaluation allocates them all
+                module.call_method1(intern!(py, "eval"), (dict.values(),))?;
+            }
+            let mut tensors = Vec::with_capacity(arrays.len());
+            // the buffers the MLX arrays export, held while the file is read into them
+            let mut buffers = Vec::new();
+            for ((start, end), tensor) in arrays {
+                let (ptr, nbytes): (u64, usize) = match self.framework {
+                    // an empty array has nothing to read, and its buffer does not cast to bytes
+                    Framework::Mlx if start == end => (0, 0),
+                    Framework::Mlx => {
+                        let buffer = mlx_bytes(&tensor)?;
+                        if buffer.readonly() {
+                            return Ok(None);
+                        }
+                        let at = (buffer.buf_ptr() as u64, buffer.len_bytes());
+                        buffers.push(buffer);
+                        at
+                    }
+                    Framework::Pytorch => (
+                        tensor.call_method0(intern!(py, "data_ptr"))?.extract()?,
+                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
+                    ),
+                    _ => (
+                        tensor
+                            .getattr(intern!(py, "__array_interface__"))?
+                            .get_item(intern!(py, "data"))?
+                            .get_item(0)?
+                            .extract()?,
+                        tensor.getattr(intern!(py, "nbytes"))?.extract()?,
+                    ),
+                };
+                if nbytes != end - start {
+                    return Ok(None);
+                }
+                tensors.push((start..end, ptr));
+            }
+            let file = self.file.clone();
+            // SAFETY: each address holds its range's bytes in an array just
+            // allocated, which `dict` keeps alive and only this call accesses. A
+            // torch or numpy array owns that memory; an evaluated MLX array
+            // exports it as a writable buffer, held in `buffers` during the read.
+            let read = py.detach(|| unsafe {
+                crate::engine::read(file, self.offset, &tensors, CPU_READ_THREADS)
+            });
+            drop(buffers);
+            read.map_err(|e| {
+                SafetensorError::new_err(format!("Could not read tensors from file: {e}"))
+            })?;
+            Ok(Some(dict.into()))
         })
     }
 
@@ -2152,7 +2481,7 @@ pub struct TensorStream {
     iter: TensorIter<Py<PyAny>>,
     /// per span, aligned with the loader's spans
     names: Vec<String>,
-    device: i32,
+    place: Place,
     alloc_stream: u64,
     background: Arc<Background>,
     _keepalive: Option<Py<PyAny>>,
@@ -2165,7 +2494,7 @@ impl TensorStream {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
-        let current = current_stream(py, self.device)?;
+        let current = place_stream(py, self.place)?;
         match py.detach(|| self.iter.next()) {
             None => Ok(None),
             Some(Err(e)) => Err(self.background.error(py, &e, e.to_string())),
@@ -2193,9 +2522,8 @@ impl TensorStream {
 ///     backend (`str`, *keyword-only*, defaults to `"mmap"`):
 ///         Storage backend used to serve tensor bytes. `"mmap"` (the default)
 ///         memory-maps the file; `"pread"` reads tensor bytes with `pread(2)`.
-///         On Apple-silicon MPS, prefer `"pread"`: it reads straight into
-///         shared `MTLBuffer`s (1x model memory, no page-cache duplication) and
-///         loads a full model several times faster than `"mmap"`.
+///         On Apple-silicon MPS, `get_tensor` with `"pread"` reads straight into
+///         the tensor's Metal buffer.
 #[pyclass(frozen)]
 #[allow(non_camel_case_types)]
 struct safe_open {
@@ -2227,22 +2555,27 @@ impl safe_open {
         })
     }
 
-    /// Start loading the file's tensors to a CUDA device in the background.
+    /// Start loading the file's tensors to a CUDA device, or to MPS on Apple
+    /// silicon, in the background.
     ///
     /// Returns a [`PrefetchLoader`] that hands each tensor out once, by
     /// [`PrefetchLoader::take`] or by iterating it as `(name, tensor)` pairs in
-    /// readiness order, as tensors torch allocates as the load advances, at most
+    /// readiness order, as tensors allocated as the load advances, at most
     /// about 1 GiB ahead of the reads. The handle itself
     /// is unchanged: its header queries and [`Self::get_slice`] keep working, and several loaders can be
     /// started from one handle (for instance one per device). Requires
     /// `framework="pt"`; works with either backend. Each loader runs `threads`
-    /// reader threads; all loaders in the process share one pinned staging
+    /// reader threads; all CUDA loaders in the process share one pinned staging
     /// pool.
     ///
-    /// Tensors are allocated on the CUDA stream current at the call, and their copies
-    /// wait for the work queued on that stream when they are allocated. To load
+    /// On CUDA, torch allocates the tensors on the stream current at the call, and their
+    /// copies wait for the work queued on that stream when they are allocated. To load
     /// independently of that work, call `prefetch` under a side stream
     /// (`with torch.cuda.stream(side):`); torch then keeps a separate cache for it.
+    ///
+    /// On MPS, which needs torch 2.9 or later, each tensor wraps a Metal buffer
+    /// allocated by safetensors, as with `get_tensor`, and reads go through the
+    /// page cache.
     ///
     /// Args:
     ///     plan (`Dict[str, Optional[Any]]`, *optional*):
@@ -2255,7 +2588,8 @@ impl safe_open {
     ///         Tensors absent from the plan are not loaded by this loader.
     ///         `None` (the default) loads every tensor whole.
     ///     device (`str` or `int`, *optional*):
-    ///         The CUDA device to load to; defaults to the handle's `device`.
+    ///         The CUDA device to load to, or `"mps"`; defaults to the handle's
+    ///         `device`.
     ///     threads (`int`, defaults to 16):
     ///         Reader threads for this loader.
     ///     direct (`bool`, *optional*):
@@ -2264,7 +2598,9 @@ impl safe_open {
     ///         uncached for later loads. `None` (the default) reads the parts already
     ///         cached from the cache and the rest directly; `True` reads everything
     ///         directly; `False` reads everything through the cache. Filesystems that
-    ///         do not support direct reads always go through the cache.
+    ///         do not support direct reads always go through the cache. On macOS,
+    ///         `None` reads through the cache too, and `True` still takes from the
+    ///         cache what it holds.
     ///
     /// Raises if a planned tensor has a dtype the installed torch cannot represent
     /// (F6, F8_E8M0 before torch 2.7, F4 before 2.8), if a slice has a step other
@@ -2360,9 +2696,13 @@ impl safe_open {
     /// Returns every tensor in the file as a dict keyed by name.
     ///
     /// Equivalent to iterating `offset_keys()` and calling `get_tensor` on
-    /// each; for `device="mps"` it instead bulk-allocates Shared MTLBuffers,
-    /// parallel-`pread(2)`s into them, and hands them off via DLPack. On a CUDA
-    /// device with PyTorch, it loads through `prefetch`.
+    /// each. On a CUDA device with PyTorch, and on Apple-silicon MPS with torch
+    /// 2.9 or later, it loads through `prefetch`. A file larger than 2 MiB is
+    /// read in parallel:
+    ///
+    /// - with PyTorch on the CPU and the `"pread"` backend, on Linux and macOS
+    /// - with numpy, on Linux and macOS
+    /// - with MLX, on macOS
     ///
     /// Returns:
     ///     (`Dict[str, Tensor]`):
@@ -2655,8 +2995,8 @@ impl PySafeSlice {
             }
             Storage::Torch(storage) => Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let torch = get_module(py, &TORCH_MODULE)?;
-                let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
-                let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, false)?;
+                let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
+                let torch_uint8: Py<PyAny> = get_pydtype(torch, Dtype::U8, &Framework::Pytorch)?;
                 let kwargs = [(intern!(py, "dtype"), torch_uint8)].into_py_dict(py)?;
                 let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                 let shape = self.info.shape.to_vec();
@@ -2699,7 +3039,8 @@ impl PySafeSlice {
                     };
                     if let Some(intermediary_dtype) = intermediary_dtype {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(torch, intermediary_dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(torch, intermediary_dtype, &Framework::Pytorch)?;
                         let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                         tensor = tensor
                             .getattr(intern!(py, "view"))?
@@ -2713,7 +3054,8 @@ impl PySafeSlice {
                     tensor = torch.getattr(intern!(py, "from_numpy"))?.call1((numpy,))?;
                     if intermediary_dtype.is_some() {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
                         let view_kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
                         tensor = tensor
                             .getattr(intern!(py, "view"))?
@@ -2739,8 +3081,8 @@ impl PySafeSlice {
                 } else {
                     self.info.dtype
                 };
-                let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
-                let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, false)?;
+                let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
+                let paddle_uint8: Py<PyAny> = get_pydtype(paddle, Dtype::U8, &Framework::Paddle)?;
                 let shape = self.info.shape.to_vec();
                 let shape: Py<PyAny> = shape.into_pyobject(py)?.into();
                 let start = (self.info.data_offsets.0 + self.offset) as isize;
@@ -2777,7 +3119,8 @@ impl PySafeSlice {
                     };
                     if let Some(intermediary_dtype) = intermediary_dtype {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(paddle, intermediary_dtype, false)?;
+                        let dtype: Py<PyAny> =
+                            get_pydtype(paddle, intermediary_dtype, &Framework::Paddle)?;
                         tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                     }
                     let numpy = tensor
@@ -2788,7 +3131,7 @@ impl PySafeSlice {
                     tensor = paddle.getattr(intern!(py, "to_tensor"))?.call1((numpy,))?;
                     if intermediary_dtype.is_some() {
                         // Reinterpret to f16 for numpy compatibility.
-                        let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, false)?;
+                        let dtype: Py<PyAny> = get_pydtype(paddle, cur_type, &Framework::Paddle)?;
                         tensor = tensor.getattr(intern!(py, "view"))?.call1((dtype,))?;
                     }
                 }
@@ -2824,15 +3167,6 @@ fn get_module<'a>(
         .ok_or_else(|| SafetensorError::new_err("Could not find module"))?
         .bind(py);
     Ok(module)
-}
-
-/// One pread(2) job: read `nbytes` from `file_offset` into `write_ptr`.
-#[allow(dead_code)]
-struct PreadJob {
-    name: String,
-    file_offset: u64,
-    nbytes: usize,
-    write_ptr: usize,
 }
 
 /// Mark `file` to bypass the page cache for `read`/`pread` calls on macOS.
@@ -2888,64 +3222,6 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     }
 }
 
-/// Run a set of pread(2) jobs in parallel without holding the GIL.
-///
-/// Caller must ensure each `(write_ptr, nbytes)` names a distinct, mutable,
-/// allocated buffer that outlives this call (the GIL is released for the
-/// duration). The number of workers is capped at 8: beyond that, NVMe and
-/// Apple SSD reads should be I/O-bound rather than CPU-bound.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-fn parallel_pread(
-    py: Python<'_>,
-    file: &File,
-    jobs: &[PreadJob],
-) -> Result<(), (String, std::io::Error)> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    py.detach(|| {
-        let next = AtomicUsize::new(0);
-        const MAX_WORKERS: usize = 8;
-        let n_workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(MAX_WORKERS)
-            .min(jobs.len().max(1));
-
-        std::thread::scope(|s| -> Result<(), (String, std::io::Error)> {
-            let mut handles = Vec::with_capacity(n_workers);
-            for _ in 0..n_workers {
-                let next = &next;
-                handles.push(s.spawn(move || -> Result<(), (String, std::io::Error)> {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= jobs.len() {
-                            return Ok(());
-                        }
-                        let job = &jobs[i];
-                        // SAFETY: caller contract (distinct, alive, mutable buffers).
-                        let buf = unsafe {
-                            std::slice::from_raw_parts_mut(job.write_ptr as *mut u8, job.nbytes)
-                        };
-                        read_exact_at(file, buf, job.file_offset)
-                            .map_err(|e| (job.name.clone(), e))?;
-                    }
-                }));
-            }
-            for h in handles {
-                h.join().map_err(|_| {
-                    (
-                        "<worker panic>".to_string(),
-                        std::io::Error::other("worker panicked"),
-                    )
-                })??;
-            }
-            Ok(())
-        })
-    })
-}
-
 /// Storage shape for torch tensors. F4 packs two elements per byte, so the
 /// `torch.empty` shape halves the last dim relative to the logical shape
 /// recorded in the safetensors header.
@@ -2995,6 +3271,18 @@ fn mps_tensor_from_buf(
     buf: crate::metal::MTLBuffer,
 ) -> PyResult<Py<PyAny>> {
     let storage_shape = torch_storage_shape(dtype, logical_shape)?;
+    mps_tensor_from_storage(py, framework, dtype, &storage_shape, buf)
+}
+
+/// As [`mps_tensor_from_buf`], from the shape torch stores `dtype` with.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn mps_tensor_from_storage(
+    py: Python<'_>,
+    framework: &Framework,
+    dtype: Dtype,
+    storage_shape: &[usize],
+    buf: crate::metal::MTLBuffer,
+) -> PyResult<Py<PyAny>> {
     let shape_i64: Vec<i64> = storage_shape.iter().map(|&n| n as i64).collect();
 
     let view_target = if dlpack::dlpack_supported_native(dtype) {
@@ -3028,6 +3316,23 @@ fn mps_tensor_from_buf(
     }
 }
 
+/// A torch tensor on a new Metal buffer of `size` bytes for `meta`'s span, and
+/// the host address of its bytes.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn mps_empty(py: Python<'_>, meta: &SpanMeta, size: usize) -> PyResult<(u64, Py<PyAny>)> {
+    let buf = crate::metal::MTLBuffer::alloc_shared(size)
+        .map_err(|e| SafetensorError::new_err(e.to_string()))?;
+    let addr = buf.contents_ptr() as u64;
+    let tensor = mps_tensor_from_storage(
+        py,
+        &Framework::Pytorch,
+        meta.file_dtype,
+        &meta.storage_shape,
+        buf,
+    )?;
+    Ok((addr, tensor))
+}
+
 /// Whether torch's `from_dlpack` accepts an MPS-device capsule, added in
 /// torch 2.9. We advertise support back to 2.6, so older torch takes the
 /// generic CPU-tensor + `.to("mps")` path instead: correct on every version,
@@ -3039,8 +3344,10 @@ fn torch_supports_mps_dlpack() -> bool {
     if let Some(&supported) = TORCH_MPS_DLPACK.get() {
         return supported;
     }
-    *TORCH_MPS_DLPACK.get_or_init(|| {
-        Python::attach(|py| {
+    Python::attach(|py| {
+        // not `get_or_init`: its closure can release the GIL, and a thread that
+        // then waits for the cell while holding the GIL deadlocks with it
+        *TORCH_MPS_DLPACK.get_or_init_py_attached(py, || {
             let Ok(torch) = get_module(py, &TORCH_MODULE) else {
                 return false;
             };
@@ -3109,7 +3416,7 @@ impl<'py> PinnedCpuDest<'py> {
         logical_shape: &[usize],
         nbytes: usize,
     ) -> PyResult<Self> {
-        let dtype_obj: Py<PyAny> = get_pydtype(torch, dtype, false)?;
+        let dtype_obj: Py<PyAny> = get_pydtype(torch, dtype, &Framework::Pytorch)?;
         let storage_shape = torch_storage_shape(dtype, logical_shape)?;
         let shape_obj: Py<PyAny> = storage_shape.into_pyobject(py)?.into();
         let cpu_device: Py<PyAny> = "cpu".into_pyobject(py)?.into();
@@ -3142,7 +3449,7 @@ fn create_tensor<'a>(
     device: &'a Device,
 ) -> PyResult<Py<PyAny>> {
     Python::attach(|py| -> PyResult<Py<PyAny>> {
-        let (module, is_numpy): (&PyBound<'_, PyModule>, bool) = match framework {
+        let (module, library) = match framework {
             Framework::Pytorch => (
                 TORCH_MODULE
                     .get()
@@ -3150,7 +3457,7 @@ fn create_tensor<'a>(
                         SafetensorError::new_err(format!("Could not find module {framework}",))
                     })?
                     .bind(py),
-                false,
+                Framework::Pytorch,
             ),
             frame => {
                 // Attempt to load the frameworks
@@ -3169,10 +3476,13 @@ fn create_tensor<'a>(
                     _ => {}
                 };
 
-                (get_module(py, &NUMPY_MODULE)?, true)
+                (get_module(py, &NUMPY_MODULE)?, Framework::Numpy)
             }
         };
-        let dtype: Py<PyAny> = get_pydtype(module, dtype, is_numpy)?;
+        // numpy has no bfloat16: the bytes reach MLX as uint16
+        let mlx_bf16 = *framework == Framework::Mlx && dtype == Dtype::BF16;
+        let dtype = if mlx_bf16 { Dtype::U16 } else { dtype };
+        let dtype: Py<PyAny> = get_pydtype(module, dtype, &library)?;
         let count: usize = shape.iter().product();
         let shape = shape.to_vec();
         let tensor = if count == 0 {
@@ -3231,10 +3541,13 @@ fn create_tensor<'a>(
                     Ok(MLX_MODULE.get_or_init_py_attached(py, || module.into()))
                 })?
                 .bind(py);
-                module
-                    .getattr(intern!(py, "core"))?
-                    // .getattr(intern!(py, "array"))?
-                    .call_method1("array", (tensor,))?
+                let core = module.getattr(intern!(py, "core"))?;
+                let tensor = core.call_method1("array", (tensor,))?;
+                if mlx_bf16 {
+                    tensor.call_method1("view", (core.getattr(intern!(py, "bfloat16"))?,))?
+                } else {
+                    tensor
+                }
             }
             Framework::Paddle => {
                 let module = Python::attach(|py| -> PyResult<&Py<PyModule>> {
@@ -3248,10 +3561,9 @@ fn create_tensor<'a>(
                     device.clone().into_pyobject(py)?.into()
                 };
                 let kwargs = [(intern!(py, "place"), device)].into_py_dict(py)?;
-                let tensor = module
+                module
                     .getattr(intern!(py, "to_tensor"))?
-                    .call((tensor,), Some(&kwargs))?;
-                tensor
+                    .call((tensor,), Some(&kwargs))?
             }
             Framework::Pytorch => {
                 if device != &Device::Cpu {
@@ -3268,56 +3580,66 @@ fn create_tensor<'a>(
     })
 }
 
+/// The bytes of an evaluated MLX array, as a buffer. It goes through a
+/// `memoryview` cast to bytes: pyo3 takes neither the buffer a scalar exports
+/// nor the format of a `bfloat16` array.
+#[cfg(all(unix, target_endian = "little"))]
+fn mlx_bytes(array: &PyBound<'_, PyAny>) -> PyResult<PyUntypedBuffer> {
+    let view = pyo3::types::PyMemoryView::from(array)?
+        .call_method1(intern!(array.py(), "cast"), ("B",))?;
+    PyUntypedBuffer::get(&view)
+}
+
+/// The dtype object of `framework` for `dtype`, found in `module`, that
+/// framework's module: numpy's for the frameworks handed numpy arrays.
 fn get_pydtype(
     module: &PyBound<'_, PyModule>,
     dtype: Dtype,
-    is_numpy: bool,
+    framework: &Framework,
 ) -> PyResult<Py<PyAny>> {
-    Python::attach(|py| {
-        let dtype: Py<PyAny> = match dtype {
-            Dtype::F64 => module.getattr(intern!(py, "float64"))?.into(),
-            Dtype::F32 => module.getattr(intern!(py, "float32"))?.into(),
-            Dtype::BF16 => {
-                if is_numpy {
-                    module
-                        .getattr(intern!(py, "dtype"))?
-                        .call1(("bfloat16",))?
-                        .into()
-                } else {
-                    module.getattr(intern!(py, "bfloat16"))?.into()
-                }
-            }
-            Dtype::F16 => module.getattr(intern!(py, "float16"))?.into(),
-            Dtype::U64 => module.getattr(intern!(py, "uint64"))?.into(),
-            Dtype::I64 => module.getattr(intern!(py, "int64"))?.into(),
-            Dtype::U32 => module.getattr(intern!(py, "uint32"))?.into(),
-            Dtype::I32 => module.getattr(intern!(py, "int32"))?.into(),
-            Dtype::U16 => module.getattr(intern!(py, "uint16"))?.into(),
-            Dtype::I16 => module.getattr(intern!(py, "int16"))?.into(),
-            Dtype::U8 => module.getattr(intern!(py, "uint8"))?.into(),
-            Dtype::I8 => module.getattr(intern!(py, "int8"))?.into(),
-            Dtype::BOOL => {
-                if is_numpy {
-                    py.import("builtins")?.getattr(intern!(py, "bool"))?.into()
-                } else {
-                    module.getattr(intern!(py, "bool"))?.into()
-                }
-            }
-            Dtype::F8_E4M3 => module.getattr(intern!(py, "float8_e4m3fn"))?.into(),
-            Dtype::F8_E4M3FNUZ => module.getattr(intern!(py, "float8_e4m3fnuz"))?.into(),
-            Dtype::F8_E5M2 => module.getattr(intern!(py, "float8_e5m2"))?.into(),
-            Dtype::F8_E5M2FNUZ => module.getattr(intern!(py, "float8_e5m2fnuz"))?.into(),
-            Dtype::F8_E8M0 => module.getattr(intern!(py, "float8_e8m0fnu"))?.into(),
-            Dtype::F4 => module.getattr(intern!(py, "float4_e2m1fn_x2"))?.into(),
-            Dtype::C64 => module.getattr(intern!(py, "complex64"))?.into(),
-            dtype => {
-                return Err(SafetensorError::new_err(format!(
-                    "Dtype not understood: {dtype}"
-                )))
-            }
-        };
-        Ok(dtype)
-    })
+    use Framework::{Mlx, Paddle, Pytorch};
+    let py = module.py();
+    let unknown = || SafetensorError::new_err(format!("Dtype not understood: {dtype}"));
+    let name = match (dtype, framework) {
+        (Dtype::BOOL, Mlx) => "bool_",
+        (Dtype::BOOL, Pytorch | Paddle) => "bool",
+        (Dtype::BOOL, _) => {
+            return Ok(py
+                .import("builtins")?
+                .getattr(intern!(py, "bool"))?
+                .unbind());
+        }
+        (Dtype::BF16, Mlx | Pytorch | Paddle) => "bfloat16",
+        // numpy has it once `ml_dtypes` is imported
+        (Dtype::BF16, _) => {
+            let dtype = module.getattr(intern!(py, "dtype"))?;
+            return Ok(dtype.call1(("bfloat16",))?.unbind());
+        }
+        // MLX has no 64-bit floats on the GPU and turns them into 32-bit ones
+        (Dtype::F64, Mlx) => return Err(unknown()),
+        (Dtype::F64, _) => "float64",
+        (Dtype::F32, _) => "float32",
+        (Dtype::F16, _) => "float16",
+        (Dtype::U64, _) => "uint64",
+        (Dtype::I64, _) => "int64",
+        (Dtype::U32, _) => "uint32",
+        (Dtype::I32, _) => "int32",
+        (Dtype::U16, _) => "uint16",
+        (Dtype::I16, _) => "int16",
+        (Dtype::U8, _) => "uint8",
+        (Dtype::I8, _) => "int8",
+        (Dtype::C64, _) => "complex64",
+        // MLX has no float narrower than 16 bits
+        (_, Mlx) => return Err(unknown()),
+        (Dtype::F8_E4M3, _) => "float8_e4m3fn",
+        (Dtype::F8_E4M3FNUZ, _) => "float8_e4m3fnuz",
+        (Dtype::F8_E5M2, _) => "float8_e5m2",
+        (Dtype::F8_E5M2FNUZ, _) => "float8_e5m2fnuz",
+        (Dtype::F8_E8M0, _) => "float8_e8m0fnu",
+        (Dtype::F4, _) => "float4_e2m1fn_x2",
+        _ => return Err(unknown()),
+    };
+    Ok(module.getattr(name)?.unbind())
 }
 
 /// `err` on `path` as the `OSError` Python raises for it: Python picks
@@ -3509,6 +3831,7 @@ fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TensorStream>()?;
     m.add_class::<PrefetchLoader>()?;
     m.add_class::<TensorSpec>()?;
+    m.add_class::<FileLayout>()?;
     m.add_class::<TensorMeta>()?;
     m.add_class::<PySafeSlice>()?;
     m.add_class::<safe_open>()?;

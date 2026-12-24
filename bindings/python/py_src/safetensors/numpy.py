@@ -5,12 +5,13 @@ from typing import Dict, Optional, Union
 import numpy as np
 
 from safetensors import (
+    FileLayout,
     TensorSpec,
-    _reject_metadata_tensor_name,
     deserialize,
     safe_open,
     serialize,
     serialize_file,
+    _reject_metadata_tensor_name,
 )
 
 
@@ -55,8 +56,7 @@ def save(
     ```
     """
     _reject_metadata_tensor_name(tensor_dict)
-    keep_alive_buffer = []  # to keep copied tensors alive
-    serialized = serialize(_flatten(tensor_dict, keep_alive_buffer), metadata=metadata)
+    serialized = serialize(_flatten(tensor_dict), metadata=metadata)
     result = bytes(serialized)
     return result
 
@@ -65,7 +65,9 @@ def save_file(
     tensor_dict: Dict[str, np.ndarray],
     filename: Union[str, os.PathLike],
     metadata: Optional[Dict[str, str]] = None,
-) -> None:
+    *,
+    direct: Optional[bool] = None,
+) -> FileLayout:
     """
     Saves a dictionary of tensors into raw bytes in safetensors format.
 
@@ -78,9 +80,16 @@ def save_file(
             Optional text only metadata you might want to save in your header.
             For instance it can be useful to specify more about the underlying
             tensors. This is purely informative and does not affect tensor loading.
+        direct (`bool`, *optional*):
+            Whether to write the file directly to the disk, bypassing the page
+            cache. `None`, the default, does so for a file larger than 16 MiB;
+            `True` for any file; `False` for none. Filesystems that do not
+            support direct writes always go through the cache. Linux only.
 
     Returns:
-        `None`
+        `FileLayout`: where the file holds each tensor: `data_offset`, the start of
+        the data section, and `tensors`, each tensor's dtype, shape and offsets
+        within that section, by name, in file order.
 
     Example:
 
@@ -93,9 +102,8 @@ def save_file(
     ```
     """
     _reject_metadata_tensor_name(tensor_dict)
-    keep_alive_buffer = []  # to keep copied tensors alive
-    serialize_file(
-        _flatten(tensor_dict, keep_alive_buffer), filename, metadata=metadata
+    return serialize_file(
+        _flatten(tensor_dict), filename, metadata=metadata, direct=direct
     )
 
 
@@ -137,7 +145,10 @@ def load_file(
             The name of the file which contains the tensors
         backend (`str`, *optional*, defaults to `"mmap"`):
             Storage backend used to serve tensor bytes. `"mmap"` (default)
-            and `"pread"` uses `pread(2)` to read tensor bytes.
+            and `"pread"` uses `pread(2)` to read tensor bytes. On Linux and
+            macOS, a file larger than 2 MiB is read in parallel with either;
+            on Linux, what the page cache does not hold of it is read from the
+            disk directly and stays out of the cache.
 
     Returns:
         `Dict[str, np.ndarray]`: dictionary that contains name as key, value as `np.ndarray`

@@ -5,7 +5,7 @@
 #   - `__version__: str`
 #   - type annotations on `TensorSpec` / `serialize` / `serialize_file`
 #   - the `prefetch` method on `safe_open` and the `PrefetchLoader` class
-#   - the `PrefetchPlan` alias and the `TensorMeta` / `PySafeSlice` classes
+#   - the `PrefetchPlan` alias and the `FileLayout` / `TensorMeta` / `PySafeSlice` classes
 #
 # TODO: once we upgrade pyo3 to >= 0.28, replace `stub.py` with a dedicated
 # `tools/stub-gen` binary using `pyo3-introspection`,
@@ -61,9 +61,14 @@ def serialize_file(
     tensor_dict: Dict[str, TensorSpec],
     filename: Union[str, "os.PathLike[str]"],
     metadata: Optional[Dict[str, str]] = None,
-) -> None:
+    *,
+    direct: Optional[bool] = None,
+) -> FileLayout:
     """
     Serializes raw data into file.
+
+    On Linux, a tensor on a CUDA device (`TensorSpec.cuda`) is read from the
+    device: work that writes it must be complete before the call.
 
     Args:
         tensor_dict (`Dict[str, TensorSpec]`):
@@ -73,10 +78,15 @@ def serialize_file(
             The name of the file to write into.
         metadata (`Dict[str, str]`, *optional*):
             The optional purely text annotations
+        direct (`bool`, *optional*):
+            Whether to write the file directly to the disk, bypassing the page
+            cache. `None`, the default, does so for a file larger than 16 MiB;
+            `True` for any file; `False` for none. Filesystems that do not
+            support direct writes always go through the cache. Linux only.
 
     Returns:
-        (`NoneType`):
-            On success return None
+        (`FileLayout`):
+            Where the file holds each tensor
     """
     pass
 
@@ -99,6 +109,9 @@ class TensorSpec:
     (e.g. a numpy array, `bytes` or a `memoryview`): C-contiguous, in
     little-endian order, as many bytes as `dtype` and `shape` take. The spec
     holds the buffer, which keeps the memory alive until the spec is dropped.
+
+    `TensorSpec.cuda` describes a tensor on a CUDA device: only
+    `serialize_file`, on Linux, reads such a spec.
     """
     def __init__(
         self,
@@ -109,10 +122,36 @@ class TensorSpec:
     ) -> None:
         pass
 
+    @staticmethod
+    def cuda(
+        *,
+        dtype: str,
+        shape: Sequence[int],
+        owner: Any,
+        data_ptr: int,
+        device: int,
+    ) -> "TensorSpec":
+        """
+        Describes a tensor on CUDA device `device`: `data_ptr` is the device
+        address of its bytes, as many as `dtype` and `shape` take, and the spec
+        holds `owner` to keep them alive.
+
+        SAFETY: `data_ptr` is a raw device address. The caller must ensure it
+        is valid for as long as `owner` is alive.
+        """
+        pass
+
     @property
     def data_len(self) -> int:
         """
         The length of the tensor's buffer in bytes.
+        """
+        pass
+
+    @property
+    def device(self) -> Optional[int]:
+        """
+        The index of the CUDA device the tensor is on, `None` for host memory.
         """
         pass
 
@@ -133,6 +172,14 @@ class TensorSpec:
         the last-dim-doubled version of whatever was passed to the constructor.
         """
         pass
+
+class FileLayout:
+    """Where a file written by `serialize_file` holds its tensors."""
+
+    data_offset: int
+    """Where the data section starts in the file"""
+    tensors: Dict[str, "TensorMeta"]
+    """Each tensor's header entry by name, in file order"""
 
 class TensorMeta:
     """A tensor's header entry, as written in the file. No data is read to build it."""
@@ -156,14 +203,16 @@ class PySafeSlice:
 
 class PrefetchLoader:
     """
-    The tensors of one file loading to a CUDA device in the background, returned by
-    `safe_open.prefetch`. Each tensor is handed out once, by `take` or by iterating, as a
-    tensor torch allocated on the CUDA stream current at `prefetch`, so torch accounts for it and
-    frees it when dropped; tensors not taken are released at `close`.
+    The tensors of one file loading to a CUDA or MPS device in the background, returned by
+    `safe_open.prefetch`. Each tensor is handed out once, by `take` or by iterating; tensors not
+    taken are released at `close`.
 
-    Tensors are ready on any stream when handed out. Their memory is kept for the stream current
-    at hand-out too; reading one on yet another stream needs `record_stream`, as for any torch
-    tensor.
+    On CUDA, each one is a tensor torch allocated on the stream current at `prefetch`, so torch
+    accounts for it and frees it when dropped. Tensors are ready on any stream when handed out.
+    Their memory is kept for the stream current at hand-out too; reading one on yet another
+    stream needs `record_stream`, as for any torch tensor.
+
+    On MPS, each one wraps a Metal buffer allocated by safetensors, as with `get_tensor`.
     """
 
     def names(self) -> List[str]:
@@ -207,9 +256,8 @@ class safe_open:
         backend (`str`, *keyword-only*, defaults to `"mmap"`):
             Storage backend used to serve tensor bytes. `"mmap"` (the default)
             memory-maps the file; `"pread"` reads tensor bytes with `pread(2)`.
-            On Apple-silicon MPS, prefer `"pread"`: it reads straight into the
-            shared `MTLBuffer` (1x model memory, no page-cache duplication) and
-            loads a full model several times faster than `"mmap"`.
+            On Apple-silicon MPS, `get_tensor` with `"pread"` reads straight into
+            the tensor's Metal buffer.
     """
     def __init__(
         self,
@@ -230,20 +278,24 @@ class safe_open:
         direct: Optional[bool] = None,
     ) -> "PrefetchLoader":
         """
-        Start loading the file's tensors to a CUDA device in the background.
+        Start loading the file's tensors to a CUDA device, or to MPS on Apple silicon, in
+        the background.
 
         Returns a `PrefetchLoader` that hands each tensor out once, by `take(name)` or by
-        iterating it as `(name, tensor)` pairs in readiness order, as tensors torch allocates
+        iterating it as `(name, tensor)` pairs in readiness order, as tensors allocated
         as the load advances, at most about 1 GiB ahead of the reads. The handle itself is
         unchanged: its header queries and `get_slice` keep working, and several loaders can be
         started from one handle (for instance one per device). Requires `framework="pt"`; works
-        with either backend. Each loader runs `threads` reader threads; all loaders in the
-        process share one pinned staging pool.
+        with either backend. Each loader runs `threads` reader threads; all CUDA loaders in
+        the process share one pinned staging pool.
 
-        Tensors are allocated on the CUDA stream current at the call, and their copies
-        wait for the work queued on that stream when they are allocated. To load
+        On CUDA, torch allocates the tensors on the stream current at the call, and their
+        copies wait for the work queued on that stream when they are allocated. To load
         independently of that work, call `prefetch` under a side stream
         (`with torch.cuda.stream(side):`); torch then keeps a separate cache for it.
+
+        On MPS, which needs torch 2.9 or later, each tensor wraps a Metal buffer allocated
+        by safetensors, as with `get_tensor`, and reads go through the page cache.
 
         Args:
             plan (`Dict[str, Optional[Any]]`, *optional*):
@@ -256,7 +308,7 @@ class safe_open:
                 Tensors absent from the plan are not loaded by this loader.
                 `None` (the default) loads every tensor whole.
             device (`str` or `int`, *optional*):
-                The CUDA device to load to; defaults to the handle's `device`.
+                The CUDA device to load to, or `"mps"`; defaults to the handle's `device`.
             threads (`int`, defaults to 16):
                 Reader threads for this loader.
             direct (`bool`, *optional*):
@@ -265,7 +317,9 @@ class safe_open:
                 uncached for later loads. `None` (the default) reads the parts already
                 cached from the cache and the rest directly; `True` reads everything
                 directly; `False` reads everything through the cache. Filesystems that
-                do not support direct reads always go through the cache.
+                do not support direct reads always go through the cache. On macOS, `None`
+                reads through the cache too, and `True` still takes from the cache what it
+                holds.
 
         Raises if a planned tensor has a dtype the installed torch cannot represent
         (F6, F8_E8M0 before torch 2.7, F4 before 2.8), if a slice has a step other
@@ -340,10 +394,13 @@ class safe_open:
 
         Equivalent to iterating `offset_keys()` and calling `get_tensor` on
         each, but specific `framework` + `device` combinations take an internal
-        fast path. On Apple-silicon MPS with PyTorch and the `"pread"` backend,
-        it bulk-allocates shared `MTLBuffer`s, fills them with parallel
-        `pread(2)`, and hands them to torch via DLPack with no extra copy. On a
-        CUDA device with PyTorch, it loads through `prefetch`.
+        fast path. On a CUDA device with PyTorch, and on Apple-silicon MPS with
+        torch 2.9 or later, it loads through `prefetch`. A file larger than 2 MiB is
+        read in parallel:
+
+        - with PyTorch on the CPU and the `"pread"` backend, on Linux and macOS
+        - with numpy, on Linux and macOS
+        - with MLX, on macOS
 
         Returns:
             (`Dict[str, Tensor]`):

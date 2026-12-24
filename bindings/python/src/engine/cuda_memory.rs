@@ -2,14 +2,14 @@
 //! memory as a pool [`Backing`], events as [`Fence`]s.
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
 };
 
 use super::{
-    cuda::{api, CudaApi, CudaError, DeviceGuard, Event, Stream},
-    memory::Scatter,
-    pool::{Backing, SlabPool, SLAB_SIZE},
+    cuda::{CudaApi, CudaError, DeviceGuard, Event, Stream, api},
+    memory::{Gather, Scatter},
+    pool::{Backing, SLAB_SIZE, SlabPool},
     transfer::{Error, Fence, Staged},
 };
 use safetensors::slice::StridedCopy;
@@ -149,6 +149,34 @@ impl Scatter for CudaDevice {
 
     fn allocation_end(&self, addr: u64) -> Option<u64> {
         self.api.allocation_end(addr)
+    }
+
+    fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
+        let event = CudaEvent::record(self.api, self.device, stream as _)?;
+        Ok(Some(Arc::new(event)))
+    }
+
+    fn enter(&self) {
+        let _ = self.api.set_device(self.device);
+    }
+}
+
+impl Gather for CudaDevice {
+    unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
+        let api = self.api;
+        let done = api.with_device(self.device, |d| {
+            let issued = copies.iter().try_for_each(|c| {
+                let to = dst[c.dst..c.dst + c.width].as_mut_ptr();
+                api.memcpy_d2h_async(to, c.src as u64, c.width, self.stream)
+            });
+            let done = issued.and_then(|()| CudaEvent::record_on(api, d, self.stream));
+            if done.is_err() {
+                // `dst` is the caller's again on return: nothing may write it
+                let _ = api.stream_sync(self.stream);
+            }
+            done
+        })?;
+        done.wait()
     }
 }
 

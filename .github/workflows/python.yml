@@ -3,6 +3,8 @@ name: Python
 on:
   pull_request:
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "safetensors/**"
       - "bindings/python/**"
       - "README.md"
@@ -58,6 +60,9 @@ jobs:
       UV_SYSTEM_PYTHON: 1
       # the default torch for Linux bundles the CUDA libraries
       UV_TORCH_BACKEND: cpu
+      # build the test extension with the dev profile instead of release,
+      # reusing target/debug from clippy and cargo test
+      MATURIN_PEP517_ARGS: "--profile=dev"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -69,8 +74,6 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
-        with:
-          workspaces: "bindings/python"
 
       - name: Install Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
@@ -79,6 +82,7 @@ jobs:
           architecture: ${{ matrix.version.arch }}
 
       - name: Lint with RustFmt
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt -- --check
 
       - name: Lint with Clippy
@@ -115,6 +119,7 @@ jobs:
         shell: bash
 
       - name: Check style
+        if: matrix.os == 'ubuntu-latest'
         run: |
           uv pip install .[quality]
           ruff format --check .
@@ -137,7 +142,7 @@ jobs:
         if: matrix.version.arch == 'x64-freethreaded'
         run: |
           cargo test --locked
-          uv pip install --index-strategy unsafe-best-match --extra-index-url https://pypi.anaconda.org/scientific-python-nightly-wheels/simple ".[testing]"
+          uv pip install ".[testing]"
           # importing msgpack._cmsgpack re-enables the GIL, so force-disable
           # until msgpack declares support
           PYTHON_GIL=0 pytest -sv tests/ --ignore=tests/test_tf_comparison.py --ignore=tests/test_flax_comparison.py
@@ -203,4 +208,3 @@ jobs:
 
       - name: Run Audit
         run: cargo audit -D warnings
-        working-directory: ./bindings/python

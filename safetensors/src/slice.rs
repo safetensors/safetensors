@@ -1,5 +1,5 @@
 //! Module handling lazy loading via iterating on slices on the original buffer.
-use crate::lib::Vec;
+use crate::lib::{IntoIter, Vec};
 use crate::tensor::{Dtype, TensorView};
 use core::fmt::Display;
 use core::num::NonZeroUsize;
@@ -55,10 +55,16 @@ impl Display for InvalidSlice {
                 asked,
                 dim_size,
             } => {
-                write!(f, "index {asked} out of bounds for tensor dimension #{dim_index} of size {dim_size}")
+                write!(
+                    f,
+                    "index {asked} out of bounds for tensor dimension #{dim_index} of size {dim_size}"
+                )
             }
             InvalidSlice::MisalignedSlice => {
-                write!(f, "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid.")
+                write!(
+                    f,
+                    "The slice is slicing for subbytes dtypes, and the slice does not end up at a byte boundary, this is invalid."
+                )
             }
             InvalidSlice::UnorderedRanges { dim_index } => {
                 write!(
@@ -67,10 +73,16 @@ impl Display for InvalidSlice {
                 )
             }
             InvalidSlice::TooFragmented { copies } => {
-                write!(f, "the slice would take {copies} strided copies to gather, more than {MAX_SLICE_COPIES}")
+                write!(
+                    f,
+                    "the slice would take {copies} strided copies to gather, more than {MAX_SLICE_COPIES}"
+                )
             }
             InvalidSlice::SteppedSlice { dim_index } => {
-                write!(f, "the slice of tensor dimension #{dim_index} has a step, which slice layouts do not support")
+                write!(
+                    f,
+                    "the slice of tensor dimension #{dim_index} has a step, which slice layouts do not support"
+                )
             }
             InvalidSlice::ShapeOverflow => {
                 write!(f, "the size of the tensor in bits overflows usize")
@@ -303,10 +315,10 @@ where
 
 /// Iterator used to return the bits of the overall tensor buffer
 /// when client asks for a slice of the original tensor.
-#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
+#[cfg_attr(test, derive(Debug))]
 pub struct SliceIterator<'data> {
     view: &'data TensorView<'data>,
-    indices: Vec<(usize, usize)>,
+    indices: IntoIter<(usize, usize)>,
     newshape: Vec<usize>,
 }
 
@@ -316,18 +328,20 @@ impl<'data> SliceIterator<'data> {
         slices: &[TensorIndexer],
     ) -> Result<Self, InvalidSlice> {
         let (indices, newshape) = slice_byte_ranges(view.dtype(), view.shape(), slices)?;
-        // Reversing so we can pop faster while iterating on the slice
-        let indices = indices.into_iter().rev().collect();
         Ok(Self {
             view,
-            indices,
+            indices: indices.into_iter(),
             newshape,
         })
     }
 
     /// Gives back the amount of bytes still being in the iterator
     pub fn remaining_byte_len(&self) -> usize {
-        self.indices.iter().map(|(start, stop)| stop - start).sum()
+        self.indices
+            .as_slice()
+            .iter()
+            .map(|(start, stop)| stop - start)
+            .sum()
     }
 
     /// Gives back the amount of bytes still being in the iterator
@@ -343,20 +357,36 @@ pub type SliceByteRanges = Vec<(usize, usize)>;
 /// Post-slice tensor shape (element counts per dim).
 pub type SlicedShape = Vec<usize>;
 
-/// Resolve a `(start, stop)` half-open element range from slice bounds,
-/// defaulting unbounded ends to `0` and `dim`.
-fn narrow_bounds(left: &Bound<usize>, right: &Bound<usize>, dim: usize) -> (usize, usize) {
-    let start = match left {
-        Bound::Unbounded => 0,
-        Bound::Included(s) => *s,
-        Bound::Excluded(s) => *s + 1,
-    };
-    let stop = match right {
-        Bound::Unbounded => dim,
-        Bound::Included(s) => *s + 1,
-        Bound::Excluded(s) => *s,
-    };
-    (start, stop)
+impl TensorIndexer {
+    /// Resolve the half-open element range and step for one dimension.
+    fn bounds(
+        &self,
+        dim_index: usize,
+        dim_size: usize,
+    ) -> Result<(usize, usize, usize), InvalidSlice> {
+        let (left, right, step) = match *self {
+            Self::Select(i) => (Bound::Included(i), Bound::Included(i), 1),
+            Self::Narrow(left, right, step) => (left, right, step.get()),
+        };
+        let after = |i: usize| {
+            i.checked_add(1).ok_or(InvalidSlice::SliceOutOfRange {
+                dim_index,
+                asked: i,
+                dim_size,
+            })
+        };
+        let start = match left {
+            Bound::Unbounded => 0,
+            Bound::Included(i) => i,
+            Bound::Excluded(i) => after(i)?,
+        };
+        let stop = match right {
+            Bound::Unbounded => dim_size,
+            Bound::Included(i) => after(i)?,
+            Bound::Excluded(i) => i,
+        };
+        Ok((start, stop, step))
+    }
 }
 
 /// Compute the byte ranges and post-slice shape for a slicing operation
@@ -386,13 +416,7 @@ pub fn slice_byte_ranges(
             newshape.push(dim);
         } else {
             let slice = &slices[i];
-            let (start, stop, step) = match slice {
-                TensorIndexer::Select(s) => (*s, *s + 1, 1),
-                TensorIndexer::Narrow(left, right, step) => {
-                    let (start, stop) = narrow_bounds(left, right, dim);
-                    (start, stop, step.get())
-                }
-            };
+            let (start, stop, step) = slice.bounds(i, dim)?;
             let is_select = matches!(slice, TensorIndexer::Select(_));
             // A narrow may start at `dim` and select nothing, e.g. `[0:0]` on an empty dim.
             let start_oob = if is_select { start >= dim } else { start > dim };
@@ -417,11 +441,11 @@ pub fn slice_byte_ranges(
                 if step == 1 && start == 0 && stop == dim {
                     // Full range, nothing sliced yet; just grow the span.
                 } else if step == 1 {
-                    if start * span % 8 != 0 {
+                    if !(start * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let offset = (start * span) / 8;
-                    if stop * span % 8 != 0 {
+                    if !(stop * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let small_span = (stop * span) / 8 - offset;
@@ -429,7 +453,7 @@ pub fn slice_byte_ranges(
                 } else {
                     // Strided innermost dim: each kept element is its own run.
                     for n in (start..stop).step_by(step) {
-                        if n * span % 8 != 0 || (n + 1) * span % 8 != 0 {
+                        if !(n * span).is_multiple_of(8) || !((n + 1) * span).is_multiple_of(8) {
                             return Err(InvalidSlice::MisalignedSlice);
                         }
                         indices.push(((n * span) / 8, ((n + 1) * span) / 8));
@@ -439,7 +463,7 @@ pub fn slice_byte_ranges(
                 let capacity = (stop - start).div_ceil(step) * indices.len();
                 let mut newindices = Vec::with_capacity(capacity);
                 for n in (start..stop).step_by(step) {
-                    if n * span % 8 != 0 {
+                    if !(n * span).is_multiple_of(8) {
                         return Err(InvalidSlice::MisalignedSlice);
                     }
                     let offset = (n * span) / 8;
@@ -459,7 +483,7 @@ pub fn slice_byte_ranges(
         // happened, the whole tensor is the result. `span` ended as
         // bitsize * product(shape).
         let total_bits = span;
-        if total_bits % 8 != 0 {
+        if !total_bits.is_multiple_of(8) {
             return Err(InvalidSlice::MisalignedSlice);
         }
         indices.push((0, total_bits / 8));
@@ -486,16 +510,6 @@ pub struct StridedCopy {
     pub dst_pitch: usize,
 }
 
-/// The [`StridedCopy`]s that fill a `len`-byte result from [`SliceLayout::read`], each
-/// result byte exactly once.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gather {
-    /// The copies
-    pub copies: Vec<StridedCopy>,
-    /// The result's size in bytes
-    pub len: usize,
-}
-
 /// The bytes of a tensor that a slice reads, and how to arrange them; see [`slice_layout`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceLayout {
@@ -503,11 +517,42 @@ pub struct SliceLayout {
     pub read: Range<usize>,
     /// The result's shape
     pub shape: Vec<usize>,
-    /// `None` when the bytes read are the result
-    pub gather: Option<Gather>,
+    /// The copies that fill the result from [`Self::read`], each result byte exactly
+    /// once: a single one when the bytes read are the result, none when it is empty
+    pub copies: Vec<StridedCopy>,
 }
 
-/// The most [`StridedCopy`]s a [`Gather`] holds; more is [`InvalidSlice::TooFragmented`].
+impl SliceLayout {
+    /// The result's size in bytes
+    pub fn len(&self) -> usize {
+        self.copies.iter().map(|c| c.width * c.height).sum()
+    }
+
+    /// Whether the slice selects nothing
+    pub fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    /// The layout whose result is the bytes read
+    fn contiguous(read: Range<usize>, shape: Vec<usize>) -> Self {
+        let len = read.len();
+        let copy = StridedCopy {
+            src: 0,
+            dst: 0,
+            width: len,
+            height: 1,
+            src_pitch: 0,
+            dst_pitch: 0,
+        };
+        Self {
+            read,
+            shape,
+            copies: if len == 0 { Vec::new() } else { vec![copy] },
+        }
+    }
+}
+
+/// The most [`StridedCopy`]s a [`SliceLayout`] holds; more is [`InvalidSlice::TooFragmented`].
 pub const MAX_SLICE_COPIES: usize = 16_384;
 
 /// Computes the [`SliceLayout`] of a slice of a row-major tensor.
@@ -541,15 +586,10 @@ pub fn slice_layout(
         };
         let mut kept: Vec<Range<usize>> = Vec::with_capacity(indexers.len());
         for indexer in indexers {
-            let (start, stop) = match indexer {
-                TensorIndexer::Select(s) => (*s, s.saturating_add(1)),
-                TensorIndexer::Narrow(left, right, step) => {
-                    if step.get() != 1 {
-                        return Err(InvalidSlice::SteppedSlice { dim_index: i });
-                    }
-                    narrow_bounds(left, right, dim)
-                }
-            };
+            if matches!(indexer, TensorIndexer::Narrow(_, _, step) if step.get() != 1) {
+                return Err(InvalidSlice::SteppedSlice { dim_index: i });
+            }
+            let (start, stop, _) = indexer.bounds(i, dim)?;
             if start >= dim || stop > dim {
                 return Err(InvalidSlice::SliceOutOfRange {
                     dim_index: i,
@@ -574,11 +614,7 @@ pub fn slice_layout(
         dims.push((dim, kept));
     }
     if dims.iter().any(|(_, rs)| rs.iter().all(Range::is_empty)) {
-        return Ok(SliceLayout {
-            read: 0..0,
-            shape: result_shape,
-            gather: None,
-        });
+        return Ok(SliceLayout::contiguous(0..0, result_shape));
     }
     // no dimension is empty here, so every offset below is at most the tensor's size in bits
     dims.iter()
@@ -596,7 +632,7 @@ pub fn slice_layout(
         }
     }
     let byte = |bits: usize| {
-        if bits % 8 == 0 {
+        if bits.is_multiple_of(8) {
             Ok(bits / 8)
         } else {
             Err(InvalidSlice::MisalignedSlice)
@@ -605,19 +641,12 @@ pub fn slice_layout(
     let elem_bits = dtype.bitsize();
     let count = |rs: &[Range<usize>]| rs.iter().map(Range::len).sum::<usize>();
     match dims.as_slice() {
-        [] => {
-            return Ok(SliceLayout {
-                read: 0..byte(elem_bits)?,
-                shape: result_shape,
-                gather: None,
-            })
-        }
+        [] => return Ok(SliceLayout::contiguous(0..byte(elem_bits)?, result_shape)),
         [(_, rs)] if rs.len() == 1 => {
-            return Ok(SliceLayout {
-                read: byte(rs[0].start * elem_bits)?..byte(rs[0].end * elem_bits)?,
-                shape: result_shape,
-                gather: None,
-            })
+            return Ok(SliceLayout::contiguous(
+                byte(rs[0].start * elem_bits)?..byte(rs[0].end * elem_bits)?,
+                result_shape,
+            ));
         }
         _ => {}
     }
@@ -695,23 +724,18 @@ pub fn slice_layout(
         .map(|c| c.src + (c.height - 1) * c.src_pitch + c.width)
         .max()
         .unwrap_or(0);
-    if let [c] = copies.as_slice() {
-        if c.height == 1 {
-            return Ok(SliceLayout {
-                read: start..end,
-                shape: result_shape,
-                gather: None,
-            });
-        }
+    if let [c] = copies.as_slice()
+        && c.height == 1
+    {
+        return Ok(SliceLayout::contiguous(start..end, result_shape));
     }
     for c in &mut copies {
         c.src -= start;
     }
-    let len = byte(compact[0] * count(&dims[0].1))?;
     Ok(SliceLayout {
         read: start..end,
         shape: result_shape,
-        gather: Some(Gather { copies, len }),
+        copies,
     })
 }
 
@@ -722,7 +746,7 @@ impl<'data> Iterator for SliceIterator<'data> {
         // TODO We might want to move the logic from `new`
         // here actually to remove the need to get all the indices
         // upfront.
-        let (start, stop) = self.indices.pop()?;
+        let (start, stop) = self.indices.next()?;
         Some(&self.view.data()[start..stop])
     }
 }
@@ -736,19 +760,33 @@ mod layout_tests {
     /// Applies `layout` to a source whose byte `i` is `i`.
     fn gathered(layout: &SliceLayout) -> Vec<usize> {
         let read: Vec<usize> = layout.read.clone().collect();
-        match &layout.gather {
-            None => read,
-            Some(g) => {
-                let mut out = vec![usize::MAX; g.len];
-                for c in &g.copies {
-                    for row in 0..c.height {
-                        let (s, d) = (c.src + row * c.src_pitch, c.dst + row * c.dst_pitch);
-                        out[d..d + c.width].copy_from_slice(&read[s..s + c.width]);
-                    }
-                }
-                out
+        let mut out = vec![usize::MAX; layout.len()];
+        for c in &layout.copies {
+            for row in 0..c.height {
+                let (s, d) = (c.src + row * c.src_pitch, c.dst + row * c.dst_pitch);
+                out[d..d + c.width].copy_from_slice(&read[s..s + c.width]);
             }
         }
+        out
+    }
+
+    /// Whether the bytes read are the result, copied at once
+    fn contiguous(layout: &SliceLayout) -> bool {
+        let whole = StridedCopy {
+            src: 0,
+            dst: 0,
+            width: layout.len(),
+            height: 1,
+            src_pitch: 0,
+            dst_pitch: 0,
+        };
+        layout.copies
+            == if layout.is_empty() {
+                vec![]
+            } else {
+                vec![whole]
+            }
+            && layout.len() == layout.read.len()
     }
 
     /// The source bit offsets of the slice's elements, in result order, by enumerating
@@ -762,10 +800,7 @@ mod layout_tests {
                 Some(list) => list
                     .iter()
                     .flat_map(|ix| {
-                        let (start, stop) = match ix {
-                            TensorIndexer::Select(s) => (*s, *s + 1),
-                            TensorIndexer::Narrow(l, r, _) => narrow_bounds(l, r, dim),
-                        };
+                        let (start, stop, _) = ix.bounds(i, dim).unwrap();
                         start..stop.max(start)
                     })
                     .collect(),
@@ -810,40 +845,41 @@ mod layout_tests {
     }
 
     #[test]
-    fn whole_tensor_and_row_slices_need_no_gather() {
-        assert_eq!(check(&[6, 5], vec![vec![0..6], vec![0..5]]).gather, None);
+    fn whole_tensor_and_row_slices_are_contiguous() {
+        assert!(contiguous(&check(&[6, 5], vec![vec![0..6], vec![0..5]])));
         let rows = check(&[6, 5], vec![vec![2..4], vec![0..5]]);
-        assert_eq!((rows.read, rows.gather), (10..20, None));
-        assert_eq!(
-            check(&[4, 3, 2], vec![vec![1..3], vec![0..3], vec![0..2]]).gather,
-            None
-        );
+        assert!(contiguous(&rows));
+        assert_eq!(rows.read, 10..20);
+        assert!(contiguous(&check(
+            &[4, 3, 2],
+            vec![vec![1..3], vec![0..3], vec![0..2]]
+        )));
         let part_of_a_row = check(&[6, 5], vec![vec![2..3], vec![1..4]]);
-        assert_eq!((part_of_a_row.read, part_of_a_row.gather), (11..14, None));
+        assert!(contiguous(&part_of_a_row));
+        assert_eq!(part_of_a_row.read, 11..14);
         let r = slice_layout(Dtype::U8, &[6, 5], &[vec![(2..4).into()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (10..20, vec![2, 5], None));
+        assert!(contiguous(&r));
+        assert_eq!((r.read, r.shape), (10..20, vec![2, 5]));
         let r = slice_layout(Dtype::F32, &[], &[]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..4, vec![], None));
+        assert!(contiguous(&r));
+        assert_eq!((r.read, r.shape), (0..4, vec![]));
     }
 
     #[test]
     fn a_column_slice_is_one_strided_copy() {
         let r = check(&[6, 8], vec![vec![0..6], vec![2..5]]);
         assert_eq!(r.read, 2..(5 * 8 + 5));
-        let g = r.gather.unwrap();
-        assert_eq!(g.copies.len(), 1);
+        assert_eq!(r.copies.len(), 1);
         assert_eq!(
-            (g.copies[0].height, g.copies[0].width, g.copies[0].src_pitch),
+            (r.copies[0].height, r.copies[0].width, r.copies[0].src_pitch),
             (6, 3, 8)
         );
     }
 
     #[test]
     fn full_middle_dims_merge_into_one_copy() {
-        let g = check(&[4, 3, 8], vec![vec![0..4], vec![0..3], vec![1..3]])
-            .gather
-            .unwrap();
-        assert_eq!((g.copies.len(), g.copies[0].height), (1, 12));
+        let r = check(&[4, 3, 8], vec![vec![0..4], vec![0..3], vec![1..3]]);
+        assert_eq!((r.copies.len(), r.copies[0].height), (1, 12));
     }
 
     #[test]
@@ -862,10 +898,10 @@ mod layout_tests {
         );
         check(&[7], vec![vec![1..3, 4..6]]);
         // touching ranges merge, so a whole dimension stays whole
-        assert_eq!(
-            check(&[6, 5], vec![vec![0..2, 2..6], vec![0..5]]).gather,
-            None
-        );
+        assert!(contiguous(&check(
+            &[6, 5],
+            vec![vec![0..2, 2..6], vec![0..5]]
+        )));
     }
 
     #[test]
@@ -886,11 +922,11 @@ mod layout_tests {
         let r = check(&[4, 4], vec![vec![1..1], vec![0..4]]);
         assert_eq!((r.read, r.shape), (0..0, vec![0, 4]));
         let r = slice_layout(Dtype::U8, &[5, 0], &[vec![(0..1).into(), (3..4).into()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..0, vec![2, 0], None));
+        assert_eq!((r.read, r.shape, r.copies), (0..0, vec![2, 0], vec![]));
         let reversed =
             TensorIndexer::Narrow(Bound::Included(3), Bound::Excluded(1), NonZeroUsize::MIN);
         let r = slice_layout(Dtype::U8, &[8, 2], &[vec![reversed.clone()]]).unwrap();
-        assert_eq!((r.read, r.shape, r.gather), (0..0, vec![0, 2], None));
+        assert_eq!((r.read, r.shape, r.copies), (0..0, vec![0, 2], vec![]));
         let r = slice_layout(Dtype::U8, &[8, 2], &[vec![(0..2).into(), reversed]]).unwrap();
         assert_eq!((r.read, r.shape), (0..4, vec![2, 2]));
     }
@@ -940,12 +976,14 @@ mod layout_tests {
             slice_layout(u8, &[4, 8], &[vec![(0..4).into()], vec![by2]]),
             Err(InvalidSlice::SteppedSlice { dim_index: 1 })
         );
-        assert!(slice_layout(
-            Dtype::F4,
-            &[4, 8],
-            &[vec![(0..4).into()], vec![(2..6).into()]]
-        )
-        .is_ok());
+        assert!(
+            slice_layout(
+                Dtype::F4,
+                &[4, 8],
+                &[vec![(0..4).into()], vec![(2..6).into()]]
+            )
+            .is_ok()
+        );
         assert_eq!(
             slice_layout(
                 Dtype::F4,
@@ -995,7 +1033,9 @@ mod layout_tests {
                     .take(sliced)
                     .map(|(mut cuts, &dim)| {
                         cuts.sort();
-                        cuts.chunks_exact(2)
+                        let (pairs, _) = cuts.as_chunks::<2>();
+                        pairs
+                            .iter()
                             .filter(|pair| pair[0].0 < dim)
                             .map(|pair| match (pair[0], pair[1].0) {
                                 ((start, true), stop) if stop == start + 1 => {
@@ -1022,31 +1062,28 @@ mod layout_tests {
                 Err(e) => panic!("{e:?}"),
             };
             let elements: usize = layout.shape.iter().product();
-            let len = match &layout.gather {
-                None => layout.read.len(),
-                Some(g) => {
-                    let src_end = |c: &StridedCopy| c.src + (c.height - 1) * c.src_pitch + c.width;
-                    let mut rows = Vec::new();
-                    for c in &g.copies {
-                        prop_assert!(c.width > 0 && c.height > 0);
-                        prop_assert!(src_end(c) <= layout.read.len());
-                        rows.extend((0..c.height).map(|r| {
-                            let d = c.dst + r * c.dst_pitch;
-                            d..d + c.width
-                        }));
-                    }
-                    rows.sort_by_key(|r| r.start);
-                    prop_assert!(rows.windows(2).all(|w| w[0].end <= w[1].start));
-                    prop_assert!(rows.last().is_none_or(|r| r.end <= g.len));
-                    prop_assert_eq!(rows.iter().map(Range::len).sum::<usize>(), g.len);
-                    prop_assert!(g.copies.len() <= MAX_SLICE_COPIES);
-                    // `read` is tight
-                    prop_assert_eq!(g.copies.iter().map(|c| c.src).min(), Some(0));
-                    prop_assert_eq!(g.copies.iter().map(src_end).max(), Some(layout.read.len()));
-                    g.len
-                }
-            };
-            prop_assert_eq!(len * 8, elements * bits);
+            let src_end = |c: &StridedCopy| c.src + (c.height - 1) * c.src_pitch + c.width;
+            let mut rows = Vec::new();
+            for c in &layout.copies {
+                prop_assert!(c.width > 0 && c.height > 0);
+                prop_assert!(src_end(c) <= layout.read.len());
+                rows.extend((0..c.height).map(|r| {
+                    let d = c.dst + r * c.dst_pitch;
+                    d..d + c.width
+                }));
+            }
+            rows.sort_by_key(|r| r.start);
+            prop_assert!(rows.windows(2).all(|w| w[0].end <= w[1].start));
+            prop_assert!(rows.last().is_none_or(|r| r.end <= layout.len()));
+            prop_assert_eq!(rows.iter().map(Range::len).sum::<usize>(), layout.len());
+            prop_assert!(layout.copies.len() <= MAX_SLICE_COPIES);
+            // `read` is tight
+            prop_assert_eq!(layout.copies.iter().map(|c| c.src).min().unwrap_or(0), 0);
+            prop_assert_eq!(
+                layout.copies.iter().map(src_end).max().unwrap_or(0),
+                layout.read.len()
+            );
+            prop_assert_eq!(layout.len() * 8, elements * bits);
             let result = gathered(&layout);
             prop_assert_eq!(bits_of(&result), expected_bits(dtype, &shape, &slices));
 
@@ -1060,7 +1097,7 @@ mod layout_tests {
                 if let Some(it) = it {
                     prop_assert_eq!(it.newshape(), layout.shape.clone());
                     let chunks: Vec<&[u8]> = it.collect();
-                    prop_assert_eq!(layout.gather.is_none(), chunks.len() <= 1);
+                    prop_assert_eq!(contiguous(&layout), chunks.len() <= 1);
                     let offsets: Vec<usize> = chunks
                         .iter()
                         .flat_map(|c| {
@@ -1079,6 +1116,38 @@ mod layout_tests {
 mod tests {
     use super::*;
     use crate::tensor::{Dtype, TensorView};
+
+    #[test]
+    fn test_slice_bound_overflow() {
+        for dim in [4, usize::MAX] {
+            let shape = [2, dim];
+            for indexer in [
+                TensorIndexer::Select(usize::MAX),
+                TensorIndexer::Narrow(
+                    Bound::Excluded(usize::MAX),
+                    Bound::Unbounded,
+                    NonZeroUsize::MIN,
+                ),
+                (..=usize::MAX).into(),
+            ] {
+                let expected = InvalidSlice::SliceOutOfRange {
+                    dim_index: 1,
+                    asked: usize::MAX,
+                    dim_size: dim,
+                };
+                let ranges = [(..).into(), indexer.clone()];
+                assert_eq!(
+                    slice_byte_ranges(Dtype::U8, &shape, &ranges).unwrap_err(),
+                    expected
+                );
+                let layout = [vec![(..).into()], vec![indexer]];
+                assert_eq!(
+                    slice_layout(Dtype::U8, &shape, &layout).unwrap_err(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_helpers() {
@@ -1169,7 +1238,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(iterator, Err(InvalidSlice::MisalignedSlice));
+        assert_eq!(iterator.unwrap_err(), InvalidSlice::MisalignedSlice);
     }
 
     #[test]
@@ -1227,16 +1296,18 @@ mod tests {
         assert_eq!(iterator.next(), Some(&data[0..24]));
         assert_eq!(iterator.next(), None);
 
-        assert!(SliceIterator::new(
-            &attn_0,
-            &[
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-                TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
-            ],
-        )
-        .is_err(),);
+        assert!(
+            SliceIterator::new(
+                &attn_0,
+                &[
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                    TensorIndexer::Narrow(Bound::Unbounded, Bound::Unbounded, NonZeroUsize::MIN),
+                ],
+            )
+            .is_err(),
+        );
     }
 
     #[test]
@@ -1314,8 +1385,11 @@ mod tests {
             ],
         )
         .unwrap();
+        assert_eq!(iterator.remaining_byte_len(), 16);
         assert_eq!(iterator.next(), Some(&data[4..12]));
+        assert_eq!(iterator.remaining_byte_len(), 8);
         assert_eq!(iterator.next(), Some(&data[16..24]));
+        assert_eq!(iterator.remaining_byte_len(), 0);
         assert_eq!(iterator.next(), None);
     }
 
@@ -1404,12 +1478,13 @@ mod tests {
                         NonZeroUsize::MIN
                     ),
                 ],
-            ),
-            Err(InvalidSlice::SliceOutOfRange {
+            )
+            .unwrap_err(),
+            InvalidSlice::SliceOutOfRange {
                 asked: 3,
                 dim_index: 1,
                 dim_size: 3,
-            })
+            }
         );
         assert_eq!(
             SliceIterator::new(
@@ -1422,12 +1497,13 @@ mod tests {
                         NonZeroUsize::MIN
                     ),
                 ],
-            ),
-            Err(InvalidSlice::SliceOutOfRange {
+            )
+            .unwrap_err(),
+            InvalidSlice::SliceOutOfRange {
                 asked: 4,
                 dim_index: 1,
                 dim_size: 3,
-            })
+            }
         );
         assert_eq!(
             SliceIterator::new(
@@ -1437,8 +1513,9 @@ mod tests {
                     TensorIndexer::Select(1),
                     TensorIndexer::Select(1),
                 ],
-            ),
-            Err(InvalidSlice::TooManySlices)
+            )
+            .unwrap_err(),
+            InvalidSlice::TooManySlices
         );
     }
 }
