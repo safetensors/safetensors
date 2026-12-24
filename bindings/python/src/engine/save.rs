@@ -6,10 +6,9 @@ use std::{ops::Range, path::Path};
 use super::{
     cuda::api,
     cuda_memory::{CudaDevice, MAX_DEVICES, pinned_pool},
-    file::write_file,
     memory::{Host, LoadPlan, Memory, Span},
     pool::{SLAB_SIZE, Slab, SlabPool},
-    transfer::{CHUNK_SIZE, Error, Source, Staged},
+    transfer::{CHUNK_SIZE, Error, Source, Staged, write_file},
 };
 
 /// The memory a tensor's address is in

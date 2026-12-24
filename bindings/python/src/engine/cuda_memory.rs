@@ -8,11 +8,11 @@ use std::sync::{
 
 use super::{
     cuda::{CudaApi, CudaError, DeviceGuard, Event, Stream, api},
-    memory::{Gather, Scatter},
+    loader::Prefetch,
+    memory::{Gather, Scatter, StridedCopy},
     pool::{Backing, SLAB_SIZE, SlabPool},
     transfer::{Error, Fence, Staged},
 };
-use safetensors::slice::StridedCopy;
 
 /// Whether a CUDA runtime is loaded in this process
 pub fn available() -> bool {
@@ -112,7 +112,7 @@ impl CudaDevice {
 }
 
 impl Scatter for CudaDevice {
-    fn scatter(
+    unsafe fn scatter(
         &self,
         staged: Staged,
         copies: &[StridedCopy],
@@ -150,7 +150,9 @@ impl Scatter for CudaDevice {
     fn allocation_end(&self, addr: u64) -> Option<u64> {
         self.api.allocation_end(addr)
     }
+}
 
+impl Prefetch for CudaDevice {
     fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
         let event = CudaEvent::record(self.api, self.device, stream as _)?;
         Ok(Some(Arc::new(event)))

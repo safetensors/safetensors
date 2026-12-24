@@ -4,12 +4,28 @@ An internal Rust crate for moving bytes between files and memory on Unix.
 
 ## Planned transfers
 
-The Python bindings use `transfer` for loading, prefetching and saving.
+For a parallel read into host memory, `transfer::read` takes a file, an
+offset, sorted pairs of byte ranges and destination addresses, and a
+thread count. Ranges are relative to the offset. The caller must keep the
+destinations writable and exclusive until the function returns. A failed
+read can leave them partially written.
+
+The Python bindings use the same transfer loop for loading, prefetching
+and saving. A `LoadPlan` groups adjacent spans into chunks of up to 16 MiB
+without reading across gaps. Strided copies describe rows in bytes, so
+the caller handles shapes, dtypes and slicing.
+
 The caller splits the work into file ranges and supplies a `Source` and a
 `Sink`. Workers claim ranges from the `Plan`. A sink can read directly into
 its destination or use a staging buffer from a shared `SlabPool`.
 When a copy runs asynchronously, the pool waits for its `Fence` before
 reusing the buffer.
+
+`FileSource` reads from a file. On Linux, `transfer::write_file` saves a
+complete file and replaces an existing destination only on success. Its
+`Source` must fill every byte of each requested range, including on retry.
+For example, the Python bindings combine `Memory::gather_into` calls for
+the host and each device. Each call leaves the other spans untouched.
 
 ## Queued reads
 

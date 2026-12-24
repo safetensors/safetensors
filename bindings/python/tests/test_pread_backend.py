@@ -182,6 +182,19 @@ class PreadBackendTests(unittest.TestCase):
             t = load_file_pt(path, backend="pread")["t"]
             self.assertEqual(t.untyped_storage().resizable(), parallel)
 
+    @unittest.skipIf(
+        sys.platform not in ("linux", "darwin") or sys.byteorder == "big",
+        "reads in parallel on Linux and macOS",
+    )
+    def test_load_file_parallel_cpu_ignores_default_device(self):
+        path = os.path.join(self.tempdir.name, "cpu.safetensors")
+        data = torch.arange(2 * MIB + 1, dtype=torch.uint8)
+        save_file({"x": data}, path)
+        with torch.device("meta"):
+            got = load_file_pt(path, device="cpu", backend="pread")["x"]
+        self.assertEqual(got.device.type, "cpu")
+        self.assertTrue(torch.equal(got, data))
+
     def test_get_slice(self):
         with safe_open(self.path, framework="pt", device="cpu", backend="pread") as f:
             slice_obj = f.get_slice("fp32_2d")

@@ -164,7 +164,9 @@ impl Shared {
             drop(state);
             let done = Done {
                 id: read.id,
-                result: pread_all(&read),
+                // SAFETY: `Mover::submit` requires the descriptor and destination
+                // to remain valid until the caller reaps this completion.
+                result: unsafe { pread_all(read.fd, read.offset, read.dst, read.len) },
             };
             state = self.state.lock().unwrap();
             state.done.push_back(done);

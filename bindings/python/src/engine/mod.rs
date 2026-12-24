@@ -3,21 +3,17 @@ mod cuda;
 #[cfg(unix)]
 mod cuda_memory;
 #[cfg(unix)]
-mod file;
+mod layout;
 #[cfg(unix)]
 mod loader;
-#[cfg(unix)]
-mod memory;
-#[cfg(all(unix, target_endian = "little"))]
-mod read;
 #[cfg(target_os = "linux")]
 mod save;
 
 #[cfg(unix)]
-use byte_mover::transfer::{self, pool};
+use byte_mover::transfer::{self, memory, pool};
 
 #[cfg(all(unix, target_endian = "little"))]
-pub use read::read;
+pub use byte_mover::transfer::read;
 #[cfg(target_os = "linux")]
 pub use save::{Location, save};
 #[cfg(unix)]

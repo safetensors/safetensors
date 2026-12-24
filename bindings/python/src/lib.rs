@@ -2346,8 +2346,15 @@ impl Open {
             }
             let dict = PyDict::new(py);
             let mut tensors = Vec::with_capacity(infos.len());
+            let kwargs = PyDict::new(py);
+            if !numpy {
+                // Workers need host addresses even if torch's default device
+                // is elsewhere. Parse the device once for the whole batch.
+                let cpu = module.call_method1(intern!(py, "device"), (intern!(py, "cpu"),))?;
+                kwargs.set_item(intern!(py, "device"), cpu)?;
+            }
             for (name, info, dtype) in infos {
-                let kwargs = [(intern!(py, "dtype"), dtype)].into_py_dict(py)?;
+                kwargs.set_item(intern!(py, "dtype"), dtype)?;
                 let shape = info.shape.clone();
                 let tensor = module.call_method(intern!(py, "empty"), (shape,), Some(&kwargs))?;
                 let (start, end) = info.data_offsets;
