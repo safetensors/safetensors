@@ -1,0 +1,29 @@
+[package]
+name = "nb_safetensors"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "nb_safetensors"
+crate-type = ["cdylib", "staticlib"]
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+debug = false
+strip = true
+
+[dependencies]
+serde_json = "1"
+base64 = "0.22"
+
+[dependencies.safetensors]
+path = "../../../../safetensors"
+features = ["std"]
+
+[features]
+default = ["enabled"]
+enabled = ["safetensors/std"]
+
+[workspace]

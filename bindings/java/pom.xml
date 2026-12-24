@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>org.bytedeco</groupId>
+  <artifactId>safetensors-parent</artifactId>
+  <version>0.9.0-1.5.14</version>
+  <packaging>pom</packaging>
+
+  <name>safetensors (Java bindings)</name>
+  <description>Hugging Face safetensors 0.9.0 (upstream 0.9.0-dev.0, main 8265111) full Rust transpilation via nativebridge, fastsafetensors acceleration, compressed-tensors replication, and PyTorch zero-copy router.</description>
+  <url>https://github.com/mullerhai/safetensors</url>
+
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.release>22</maven.compiler.release>
+    <safetensors.build.dir>${project.basedir}/build</safetensors.build.dir>
+    <safetensors.native.library>safetensors_jni</safetensors.native.library>
+    <pytorch.version>2.16.0-1.5.14</pytorch.version>
+  </properties>
+
+  <modules>
+    <!-- Java glue: generated classes, transpiled bridge, fast/compress modules, router. -->
+    <module>safetensors</module>
+    <!-- Native JNI library built from the upstream Rust safetensors crate. -->
+    <module>safetensors-native</module>
+  </modules>
+</project>

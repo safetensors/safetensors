@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.bytedeco</groupId>
+    <artifactId>safetensors-parent</artifactId>
+    <version>0.9.0-1.5.14</version>
+  </parent>
+
+  <artifactId>safetensors-native</artifactId>
+  <packaging>jar</packaging>
+  <name>safetensors (native)</name>
+
+  <properties>
+    <safetensors.platform>linux-x86_64</safetensors.platform>
+    <safetensors.native.extension>so</safetensors.native.extension>
+  </properties>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.4.1</version>
+        <executions>
+          <execution>
+            <id>default-jar</id>
+            <configuration>
+              <excludes><exclude>**/*.${safetensors.native.extension}</exclude></excludes>
+              <archive>
+                <manifestEntries>
+                  <Implementation-Title>safetensors-native</Implementation-Title>
+                  <Implementation-Version>${project.version}</Implementation-Version>
+                </manifestEntries>
+              </archive>
+            </configuration>
+          </execution>
+          <execution>
+            <id>native-jar</id>
+            <phase>package</phase>
+            <goals><goal>jar</goal></goals>
+            <configuration>
+              <classifier>${safetensors.platform}</classifier>
+              <includes><include>**/*.${safetensors.native.extension}</include></includes>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>
