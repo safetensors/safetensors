@@ -1370,7 +1370,7 @@ impl Open {
         let file = Python::attach(|py| py.detach(|| File::open(&filename)))
             .map_err(|e| os_error(&e, &filename))?;
         let file = Arc::new(file);
-        let device = device.unwrap_or(Device::Cpu);
+        let mut device = device.unwrap_or(Device::Cpu);
         if device != Device::Cpu
             && framework != Framework::Pytorch
             && framework != Framework::Paddle
@@ -1407,6 +1407,24 @@ impl Open {
                                     e.value(py)
                                 ))
                             })?;
+                    }
+                    if let Device::Anonymous(index) = device {
+                        // an integer is torch's current accelerator: name it, so
+                        // that CUDA and MPS take their own paths
+                        let resolved = module
+                            .call_method1(intern!(py, "device"), (index,))
+                            .map_err(|e| {
+                                SafetensorError::new_err(format!(
+                                    "device {index} is invalid: {}",
+                                    e.value(py)
+                                ))
+                            })?;
+                        let kind: String = resolved.getattr(intern!(py, "type"))?.extract()?;
+                        device = match kind.as_str() {
+                            "cuda" => Device::Cuda(index),
+                            "mps" if index == 0 => Device::Mps,
+                            _ => Device::Other(resolved.str()?.extract()?),
+                        };
                     }
                     TORCH_MODULE.get_or_init_py_attached(py, || module.into())
                 }

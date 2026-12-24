@@ -259,6 +259,22 @@ class TorchTestCase(unittest.TestCase):
                 ) as f:
                     self.assertEqual(f.get_slice("test")[1:].device.type, "meta")
 
+    def test_integer_device_is_the_accelerator(self):
+        data = {"test": torch.arange(12, dtype=torch.float32).view(3, 4)}
+        local = "./tests/data/out_safe_pt_integer_device.safetensors"
+        save_file(data, local)
+        try:
+            expected = torch.empty(0, device=0).device
+        except (RuntimeError, AssertionError):
+            with self.assertRaises(Exception):
+                load_file(local, device=0)
+            return
+        for backend in ["mmap", "pread"]:
+            with self.subTest(backend=backend):
+                tensor = load_file(local, device=0, backend=backend)["test"]
+                self.assertEqual(tensor.device, expected)
+                self.assertTrue(torch.equal(tensor.cpu(), data["test"]))
+
     def test_device_torch_does_not_know(self):
         local = "./tests/data/out_safe_pt_any_device.safetensors"
         save_file({"test": torch.zeros(2)}, local)
