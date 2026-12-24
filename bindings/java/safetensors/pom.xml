@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.bytedeco</groupId><artifactId>safetensors-parent</artifactId><version>0.9.0-1.5.14</version></parent>
+  <artifactId>safetensors</artifactId><packaging>jar</packaging><name>safetensors (Java glue)</name>
+  <dependencies>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>pytorch</artifactId><version>${pytorch.version}</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>javacpp</artifactId><version>1.5.14</version></dependency>
+    <dependency><groupId>org.bytedeco</groupId><artifactId>safetensors-native</artifactId><version>${project.version}</version></dependency>
+  </dependencies>
+  <build><plugins>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version><configuration><release>${maven.compiler.release}</release></configuration></plugin>
+    <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.1</version><configuration><archive><manifestEntries><Implementation-Title>safetensors</Implementation-Title><Implementation-Version>${project.version}</Implementation-Version></manifestEntries></archive></configuration></plugin>
+  </plugins></build>
+</project>
