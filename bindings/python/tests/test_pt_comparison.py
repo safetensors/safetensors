@@ -244,6 +244,29 @@ class TorchTestCase(unittest.TestCase):
                         self.assertTrue(torch.equal(loaded, tensor))
                     self.assertTrue(torch.equal(f.get_slice(name)[1:], tensor[1:]))
 
+    def test_device_only_torch_knows(self):
+        # no path of safetensors' own: torch moves the tensors there
+        data = {"test": torch.arange(12, dtype=torch.float32).view(3, 4)}
+        local = "./tests/data/out_safe_pt_any_device.safetensors"
+        save_file(data, local)
+        for backend in ["mmap", "pread"]:
+            with self.subTest(backend=backend):
+                reloaded = load_file(local, device="meta", backend=backend)
+                self.assertEqual(reloaded["test"].device.type, "meta")
+                self.assertEqual(reloaded["test"].shape, (3, 4))
+                with safe_open(
+                    local, framework="pt", device="meta", backend=backend
+                ) as f:
+                    self.assertEqual(f.get_slice("test")[1:].device.type, "meta")
+
+    def test_device_torch_does_not_know(self):
+        local = "./tests/data/out_safe_pt_any_device.safetensors"
+        save_file({"test": torch.zeros(2)}, local)
+        for device in ["foo", "foo:0", ""]:
+            with self.subTest(device=device):
+                with self.assertRaisesRegex(SafetensorError, "is invalid"):
+                    load_file(local, device=device)
+
     def test_zero_sized(self):
         data = {
             "test": torch.zeros((2, 0), dtype=torch.float),

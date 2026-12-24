@@ -648,12 +648,10 @@ enum Device {
     Cpu,
     Cuda(usize),
     Mps,
-    Npu(usize),
-    Xpu(usize),
-    Xla(usize),
-    Mlu(usize),
-    Musa(usize),
-    Hpu(usize),
+    /// A device safetensors has no path of its own for, by the name the
+    /// framework knows it under: tensors load on the CPU and the framework
+    /// moves them.
+    Other(String),
     /// User didn't specify accelerator, torch
     /// is responsible for choosing.
     Anonymous(usize),
@@ -661,16 +659,11 @@ enum Device {
 
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Device::Cpu => write!(f, "cpu"),
             Device::Mps => write!(f, "mps"),
             Device::Cuda(index) => write!(f, "cuda:{index}"),
-            Device::Musa(index) => write!(f, "musa:{index}"),
-            Device::Npu(index) => write!(f, "npu:{index}"),
-            Device::Xpu(index) => write!(f, "xpu:{index}"),
-            Device::Xla(index) => write!(f, "xla:{index}"),
-            Device::Mlu(index) => write!(f, "mlu:{index}"),
-            Device::Hpu(index) => write!(f, "hpu:{index}"),
+            Device::Other(name) => f.write_str(name),
             Device::Anonymous(index) => write!(f, "{index}"),
         }
     }
@@ -696,29 +689,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Device {
             match name.as_str() {
                 "cpu" => Ok(Device::Cpu),
                 "cuda" => Ok(Device::Cuda(0)),
-                "musa" => Ok(Device::Musa(0)),
                 "mps" => Ok(Device::Mps),
-                "npu" => Ok(Device::Npu(0)),
-                "xpu" => Ok(Device::Xpu(0)),
-                "xla" => Ok(Device::Xla(0)),
-                "mlu" => Ok(Device::Mlu(0)),
-                "hpu" => Ok(Device::Hpu(0)),
                 name if name.starts_with("cuda:") => parse_device(name).map(Device::Cuda),
-                name if name.starts_with("musa:") => parse_device(name).map(Device::Musa),
                 name if name.starts_with("mps:") => match parse_device(name)? {
                     0 => Ok(Device::Mps),
                     _ => Err(SafetensorError::new_err(format!(
                         "device {name} is invalid: only mps or mps:0 is supported"
                     ))),
                 },
-                name if name.starts_with("npu:") => parse_device(name).map(Device::Npu),
-                name if name.starts_with("xpu:") => parse_device(name).map(Device::Xpu),
-                name if name.starts_with("xla:") => parse_device(name).map(Device::Xla),
-                name if name.starts_with("mlu:") => parse_device(name).map(Device::Mlu),
-                name if name.starts_with("hpu:") => parse_device(name).map(Device::Hpu),
-                name => Err(SafetensorError::new_err(format!(
-                    "device {name} is invalid"
-                ))),
+                // the framework says whether it knows the name, once it is loaded
+                _ => Ok(Device::Other(name)),
             }
         } else if let Ok(number) = ob.extract::<usize>() {
             Ok(Device::Anonymous(number))
@@ -739,13 +719,8 @@ impl<'py> IntoPyObject<'py> for Device {
         match self {
             Device::Cpu => "cpu".into_pyobject(py).map(|x| x.into_any()),
             Device::Cuda(n) => format!("cuda:{n}").into_pyobject(py).map(|x| x.into_any()),
-            Device::Musa(n) => format!("musa:{n}").into_pyobject(py).map(|x| x.into_any()),
             Device::Mps => "mps".into_pyobject(py).map(|x| x.into_any()),
-            Device::Npu(n) => format!("npu:{n}").into_pyobject(py).map(|x| x.into_any()),
-            Device::Xpu(n) => format!("xpu:{n}").into_pyobject(py).map(|x| x.into_any()),
-            Device::Xla(n) => format!("xla:{n}").into_pyobject(py).map(|x| x.into_any()),
-            Device::Mlu(n) => format!("mlu:{n}").into_pyobject(py).map(|x| x.into_any()),
-            Device::Hpu(n) => format!("hpu:{n}").into_pyobject(py).map(|x| x.into_any()),
+            Device::Other(name) => name.into_pyobject(py).map(|x| x.into_any()),
             Device::Anonymous(n) => n.into_pyobject(py).map(|x| x.into_any()),
         }
     }
@@ -1423,6 +1398,16 @@ impl Open {
             match framework {
                 Framework::Pytorch => {
                     let module = PyModule::import(py, intern!(py, "torch"))?;
+                    if let Device::Other(name) = &device {
+                        module
+                            .call_method1(intern!(py, "device"), (name,))
+                            .map_err(|e| {
+                                SafetensorError::new_err(format!(
+                                    "device {name} is invalid: {}",
+                                    e.value(py)
+                                ))
+                            })?;
+                    }
                     TORCH_MODULE.get_or_init_py_attached(py, || module.into())
                 }
                 Framework::Paddle => {
