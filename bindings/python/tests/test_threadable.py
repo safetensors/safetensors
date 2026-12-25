@@ -14,7 +14,8 @@ class TestCase(unittest.TestCase):
     def test_serialize_file_releases_gil(self):
         """Test that serialize_file releases the GIL and can run concurrently."""
         # Create large numpy arrays to ensure serialization takes measurable time
-        tensor_a = np.random.randn(2000, 20000).astype(np.float32)
+        # TensorSpec borrows bytes in the format's little-endian order.
+        tensor_a = np.random.randn(2000, 20000).astype("<f4")
         tensor_b = np.random.randint(0, 128, (20000, 2000), dtype=np.int8)
 
         tensor_data = {
