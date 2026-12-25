@@ -800,6 +800,7 @@ dependencies = [
 name = "safetensors"
 version = "0.9.0-dev.0"
 dependencies = [
+ "byte-mover",
  "criterion",
  "hashbrown",
  "libc",

@@ -458,44 +458,40 @@ pub struct SafeTensors<'data> {
     data: &'data [u8],
 }
 
+fn header_range(prefix: [u8; N_LEN], file_len: usize) -> Result<Range<usize>, SafeTensorError> {
+    let n =
+        usize::try_from(u64::from_le_bytes(prefix)).map_err(|_| SafeTensorError::HeaderTooLarge)?;
+    if n > MAX_HEADER_SIZE {
+        return Err(SafeTensorError::HeaderTooLarge);
+    }
+    let end = N_LEN
+        .checked_add(n)
+        .filter(|&end| end <= file_len)
+        .ok_or(SafeTensorError::InvalidHeaderLength)?;
+    Ok(N_LEN..end)
+}
+
+fn parse_metadata(header: &[u8], data_len: usize) -> Result<Metadata, SafeTensorError> {
+    let string = core::str::from_utf8(header).map_err(SafeTensorError::InvalidHeader)?;
+    let metadata: HashMetadata =
+        serde_json::from_str(string).map_err(SafeTensorError::InvalidHeaderDeserialization)?;
+    let metadata: Metadata = metadata.try_into()?;
+    if metadata.data_len() != data_len {
+        return Err(SafeTensorError::MetadataIncompleteBuffer);
+    }
+    Ok(metadata)
+}
+
 impl<'data> SafeTensors<'data> {
-    /// Given a byte-buffer representing the whole safetensor file
-    /// parses the header, and returns the size of the header + the parsed data.
+    /// Parses the header of a complete safetensors buffer. Returns the JSON
+    /// header length (excluding the 8-byte length prefix) and the metadata.
     pub fn read_metadata(buffer: &'data [u8]) -> Result<(usize, Metadata), SafeTensorError> {
-        let buffer_len = buffer.len();
-        let Some(header_size_bytes) = buffer.get(..N_LEN) else {
-            return Err(SafeTensorError::HeaderTooSmall);
-        };
-        let arr: [u8; N_LEN] = header_size_bytes
-            .try_into()
-            .expect("this can't fail due to how `header_size_bytes` is defined above");
-        let n: usize = u64::from_le_bytes(arr)
-            .try_into()
-            .map_err(|_| SafeTensorError::HeaderTooLarge)?;
-
-        if n > MAX_HEADER_SIZE {
-            return Err(SafeTensorError::HeaderTooLarge);
-        }
-
-        let stop = n
-            .checked_add(N_LEN)
-            .ok_or(SafeTensorError::InvalidHeaderLength)?;
-
-        // the `.get(start..stop)` returns None if either index is out of bounds,
-        // so this implicitly also ensures that `stop <= buffer.len()`.
-        let Some(header_bytes) = buffer.get(N_LEN..stop) else {
-            return Err(SafeTensorError::InvalidHeaderLength);
-        };
-        let string = core::str::from_utf8(header_bytes).map_err(SafeTensorError::InvalidHeader)?;
-        let metadata: HashMetadata =
-            serde_json::from_str(string).map_err(SafeTensorError::InvalidHeaderDeserialization)?;
-        let metadata: Metadata = metadata.try_into()?;
-        let buffer_end = metadata.data_len();
-        if buffer_end + N_LEN + n != buffer_len {
-            return Err(SafeTensorError::MetadataIncompleteBuffer);
-        }
-
-        Ok((n, metadata))
+        let prefix = buffer
+            .first_chunk::<N_LEN>()
+            .ok_or(SafeTensorError::HeaderTooSmall)?;
+        let header = header_range(*prefix, buffer.len())?;
+        let metadata = parse_metadata(&buffer[header.clone()], buffer.len() - header.end)?;
+        Ok((header.len(), metadata))
     }
 
     /// Given a byte-buffer representing the whole safetensor file
@@ -600,8 +596,9 @@ impl<'data> SafeTensors<'data> {
     }
 }
 
-/// The stuct representing the header of safetensor files which allow
-/// indexing into the raw byte-buffer array and how to interpret it.
+/// The validated header describing how to locate and interpret tensor data.
+/// Enable the `file` feature to read it with `Metadata::read_from_file`
+/// without loading the data section.
 #[derive(Debug, Clone)]
 pub struct Metadata {
     metadata: Option<HashMap<String, String>>,
@@ -706,6 +703,29 @@ impl Serialize for Metadata {
 }
 
 impl Metadata {
+    /// Reads only the length prefix and JSON header from the start of `file`.
+    /// Validates the tensor offsets against the file length and returns the
+    /// metadata and the absolute byte offset of the data section. On success
+    /// the file cursor is at that offset.
+    #[cfg(feature = "file")]
+    pub fn read_from_file(file: &mut std::fs::File) -> Result<(Self, usize), SafeTensorError> {
+        use std::io::{Read, Seek};
+
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| SafeTensorError::ValidationOverflow)?;
+        if len < N_LEN {
+            return Err(SafeTensorError::HeaderTooSmall);
+        }
+        file.rewind()?;
+        let mut prefix = [0; N_LEN];
+        file.read_exact(&mut prefix)?;
+        let header = header_range(prefix, len)?;
+        let mut bytes = vec![0; header.len()];
+        file.read_exact(&mut bytes)?;
+        let metadata = parse_metadata(&bytes, len - header.end)?;
+        Ok((metadata, header.end))
+    }
+
     /// Creates a new metadata structure.
     /// May fail if there is incorrect data in the Tensor Info.
     /// Notably the tensors need to be ordered by increasing data_offsets.
@@ -1578,6 +1598,57 @@ mod tests {
             Err(err) => panic!("Unexpected error {err:?}"),
             Ok(_) => panic!("This should not be able to be deserialized"),
         }
+    }
+
+    #[cfg(feature = "file")]
+    #[test]
+    fn read_file_metadata_stops_at_data() {
+        use std::io::{Read, Seek};
+
+        let view = TensorView::new(Dtype::U8, vec![4], b"data").unwrap();
+        let bytes = serialize([("x", view)], None).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let (n, expected) = SafeTensors::read_metadata(&bytes).unwrap();
+        let (actual, offset) = Metadata::read_from_file(&mut file).unwrap();
+        assert_eq!(offset, N_LEN + n);
+        assert_eq!(file.stream_position().unwrap(), offset as u64);
+        assert_eq!(actual.data_len(), expected.data_len());
+        assert_eq!(actual.info("x").unwrap().data_offsets, (0, 4));
+        let mut data = [0; 4];
+        file.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"data");
+    }
+
+    #[cfg(feature = "file")]
+    #[test]
+    fn file_and_buffer_reject_the_same_invalid_headers() {
+        fn check(bytes: &[u8]) {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(bytes).unwrap();
+            let expected = SafeTensors::read_metadata(bytes).unwrap_err();
+            let actual = Metadata::read_from_file(&mut file).unwrap_err();
+            assert_eq!(
+                core::mem::discriminant(&actual),
+                core::mem::discriminant(&expected)
+            );
+        }
+
+        check(&[0; N_LEN - 1]);
+        check(&(MAX_HEADER_SIZE as u64 + 1).to_le_bytes());
+        check(&(MAX_HEADER_SIZE as u64).to_le_bytes());
+        for header in [
+            r#"{"__metadata__":{"a":"b","a":"c"}}"#,
+            r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+            r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            r#"{"x":{"dtype":"U8","shape":[4294967296,4294967296],"data_offsets":[0,0]}}"#,
+        ] {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            check(&bytes);
+        }
+        check(b"\x02\0\0\0\0\0\0\0{}extra");
     }
 
     #[test]

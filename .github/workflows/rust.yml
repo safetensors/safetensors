@@ -6,6 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "safetensors/**"
+      - "byte-mover/**"
       - "README.md"
       - ".github/workflows/rust.yml"
 
@@ -38,13 +39,16 @@ jobs:
         run: cargo build --locked --all-targets --verbose
 
       - name: Lint with Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run Tests
         run: cargo test --locked --verbose
 
       - name: Run No-STD Tests
         run: cargo test --locked --no-default-features --verbose
+
+      - name: Test file metadata
+        run: cargo test --locked --no-default-features --features file --lib
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
