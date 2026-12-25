@@ -183,6 +183,14 @@ cargo test --locked -p byte-mover -- --nocapture  # show skipped io_uring tests
 cargo test --locked -p byte-mover --no-default-features
 ```
 
+On Unix, enable the `byte-mover` feature on `safetensors` to read whole tensors
+or contiguous rows into caller-owned buffers with `SafeTensorFile::load_into`.
+The feature enables `file` and `std` and leaves io_uring disabled.
+
+```bash
+cargo test --locked -p safetensors --no-default-features --features byte-mover
+```
+
 #### Python Tests
 
 ```bash

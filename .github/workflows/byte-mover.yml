@@ -6,6 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "byte-mover/**"
+      - "safetensors/**"
       - ".github/workflows/byte-mover.yml"
 
 permissions:
@@ -52,3 +53,6 @@ jobs:
 
       - name: Run tests without io_uring
         run: cargo test --locked -p byte-mover --no-default-features
+
+      - name: Test the opt-in safetensors reader
+        run: cargo test --locked -p safetensors --no-default-features --features byte-mover
