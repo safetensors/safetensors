@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap}
 use std::{io::Write, path::Path};
 
 const MAX_HEADER_SIZE: usize = 100_000_000;
+const METADATA_KEY: &str = "__metadata__";
 const N_LEN: usize = size_of::<u64>();
 
 /// Possible errors that could occur while reading
@@ -694,7 +695,7 @@ impl Serialize for Metadata {
 
         if let Some(metadata) = &self.metadata {
             let sorted: BTreeMap<&String, &String> = metadata.iter().collect();
-            map.serialize_entry("__metadata__", &sorted)?;
+            map.serialize_entry(METADATA_KEY, &sorted)?;
         }
 
         for (name, info) in names.iter().zip(&self.tensors) {
@@ -734,6 +735,11 @@ impl Metadata {
     }
 
     fn validate(&self) -> Result<(), SafeTensorError> {
+        if self.index_map.contains_key(METADATA_KEY) {
+            return Err(SafeTensorError::JsonError(serde::ser::Error::custom(
+                format_args!("tensor name `{METADATA_KEY}` is reserved"),
+            )));
+        }
         let mut start = 0;
         for (i, info) in self.tensors.iter().enumerate() {
             let (s, e) = info.data_offsets;
@@ -1872,5 +1878,52 @@ mod tests {
     #[test]
     fn test_layout_no_tensors() {
         check_layout(&[], None);
+    }
+
+    #[test]
+    fn test_reject_reserved_metadata_tensor_name() {
+        let data = [1u8, 2, 3, 4];
+        let view = TensorView::new(Dtype::I32, vec![1], &data).unwrap();
+        let tensors = [(METADATA_KEY, view)];
+
+        let error = serialize(tensors.clone(), None).unwrap_err();
+        let SafeTensorError::JsonError(source) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(
+            source
+                .to_string()
+                .contains("tensor name `__metadata__` is reserved"),
+            "{source}"
+        );
+
+        let metadata = HashMap::from([("format".to_string(), "pt".to_string())]);
+        assert!(matches!(
+            serialize(tensors.clone(), Some(metadata)),
+            Err(SafeTensorError::JsonError(_))
+        ));
+        assert!(matches!(
+            file_layout(tensors, None),
+            Err(SafeTensorError::JsonError(_))
+        ));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_serialize_to_file_rejects_reserved_metadata_tensor_name() {
+        let data = [1u8, 2, 3, 4];
+        let view = TensorView::new(Dtype::I32, vec![1], &data).unwrap();
+        let tensors = [(METADATA_KEY, view)];
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reserved.safetensors");
+        let error = serialize_to_file(tensors, None, &path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tensor name `__metadata__` is reserved"),
+            "{error}"
+        );
+        assert!(!path.exists());
     }
 }
