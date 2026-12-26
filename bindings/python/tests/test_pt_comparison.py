@@ -1,9 +1,11 @@
+import os
 import sys
+import tempfile
 import unittest
 
 import torch
 
-from safetensors import safe_open
+from safetensors import SafetensorError, TensorSpec, safe_open, serialize
 from safetensors.torch import load, load_file, save, save_file
 
 
@@ -13,6 +15,14 @@ try:
     npu_present = True
 except Exception:
     npu_present = False
+
+
+requires_e8m0 = unittest.skipUnless(
+    hasattr(torch, "float8_e8m0fnu"), "E8M0 is unavailable"
+)
+requires_fp4 = unittest.skipUnless(
+    hasattr(torch, "float4_e2m1fn_x2"), "FP4 is unavailable"
+)
 
 
 class TorchTestCase(unittest.TestCase):
@@ -125,18 +135,16 @@ class TorchTestCase(unittest.TestCase):
         self.assertEqual(reloaded["test"].dtype, torch.float8_e5m2)
         self.assertEqual(reloaded["test"].item(), -0.5)
 
+    @requires_e8m0
     def test_odd_dtype_fp8_e8m0(self):
-        if not hasattr(torch, "float8_e8m0fnu"):
-            return  # torch.float8_e8m0fnu requires 2.8
-
         # E8M0 only represents positive powers of 2, so pick one that casts without loss.
         data = {"test": torch.tensor([0.5], dtype=torch.float8_e8m0fnu)}
         local = "./tests/data/out_safe_pt_mmap_small_e8m0.safetensors"
 
         save_file(data, local)
-        reloaded = load_file(local)
-        self.assertEqual(reloaded["test"].dtype, torch.float8_e8m0fnu)
-        self.assertEqual(reloaded["test"].item(), 0.5)
+        for reloaded in (load_file(local), load(save(data))):
+            self.assertEqual(reloaded["test"].dtype, torch.float8_e8m0fnu)
+            self.assertEqual(reloaded["test"].item(), 0.5)
 
     def test_odd_dtype_fp8_fnuz(self):
         if not hasattr(torch, "float8_e4m3fnuz"):
@@ -160,26 +168,49 @@ class TorchTestCase(unittest.TestCase):
         self.assertEqual(reloaded["test2"].dtype, torch.float8_e5m2fnuz)
         self.assertEqual(reloaded["test2"].item(), 0.5)
 
+    @requires_fp4
+    @requires_e8m0
     def test_odd_dtype_fp4(self):
-        if not hasattr(torch, "float4_e2m1fn_x2"):
-            return  # torch.float4_e2m1fn_x2 requires 2.8
-
-        test1 = torch.tensor([0.0], dtype=torch.float8_e8m0fnu)
-        test2 = torch.empty(2, 2, device="cpu", dtype=torch.float4_e2m1fn_x2)
+        packed = torch.arange(256, dtype=torch.uint8).reshape(8, 32)
         data = {
-            "test1": test1,
-            "test2": test2,
+            "weights": packed.view(torch.float4_e2m1fn_x2),
+            "scales": torch.tensor([0.5], dtype=torch.float8_e8m0fnu),
         }
         local = "./tests/data/out_safe_pt_mmap_fp4.safetensors"
 
         save_file(data, local)
-        reloaded = load_file(local)
-        # note: PyTorch doesn't implement torch.equal for float8 so we just compare the single element
-        self.assertEqual(reloaded["test1"].dtype, torch.float8_e8m0fnu)
-        self.assertEqual(reloaded["test1"], test1)
-        self.assertEqual(reloaded["test2"].dtype, torch.float4_e2m1fn_x2)
-        # TODO RuntimeError: "eq_cpu" not implemented for 'Float4_e2m1fn_x2'
-        # self.assertEqual(reloaded["test2"], test2)
+        for reloaded in (load_file(local), load(save(data))):
+            self.assertEqual(reloaded["scales"].dtype, torch.float8_e8m0fnu)
+            self.assertEqual(reloaded["scales"].item(), 0.5)
+            tensor = reloaded["weights"]
+            self.assertEqual(tensor.dtype, torch.float4_e2m1fn_x2)
+            self.assertEqual(tensor.shape, packed.shape)
+            self.assertTrue(torch.equal(tensor.view(torch.uint8), packed))
+
+    def test_load_empty_low_precision(self):
+        for name, code in (("float4_e2m1fn_x2", "F4"), ("float8_e8m0fnu", "F8_E8M0")):
+            with self.subTest(dtype=code):
+                # TensorSpec can describe the dtype even when torch lacks it.
+                spec = TensorSpec(dtype=name, shape=[0, 4], data=b"")
+                payload = serialize({"test": spec})
+                if not hasattr(torch, name):
+                    with self.assertRaisesRegex(KeyError, code):
+                        load(payload)
+                    continue
+
+                with torch.device("meta"):
+                    reloaded = load(payload)["test"]
+                self.assertEqual(reloaded.device.type, "cpu")
+                self.assertEqual(reloaded.dtype, getattr(torch, name))
+                self.assertEqual(reloaded.shape, (0, 4))
+
+    @requires_fp4
+    def test_load_fp4_odd_last_dimension(self):
+        # The file format allows this empty shape, but PyTorch packs pairs per row.
+        header = b'{"test":{"dtype":"F4","shape":[0,3],"data_offsets":[0,0]}}'
+        header += b" " * (-len(header) % 8)
+        with self.assertRaisesRegex(SafetensorError, "last dim"):
+            load(len(header).to_bytes(8, "little") + header)
 
     def test_zero_sized(self):
         data = {
@@ -202,6 +233,96 @@ class TorchTestCase(unittest.TestCase):
         reloaded = load_file(local)
         self.assertTrue(torch.equal(data["test"], reloaded["test"]))
         self.assertTrue(torch.equal(data["test2"], reloaded["test2"]))
+
+    def assertSavedAsSave(self, data, metadata=None, directory=None):
+        with tempfile.TemporaryDirectory(dir=directory) as d:
+            path = os.path.join(d, "out.safetensors")
+            save_file(data, path, metadata=metadata)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), save(data, metadata=metadata))
+
+    def test_save_file_writes_what_save_returns(self):
+        # odd sizes across the 16 MiB blocks the file is written in, zero-size
+        # tensors, many small ones, one metadata entry
+        data = {
+            "a": torch.arange(17 << 20, dtype=torch.uint8),
+            "empty": torch.zeros((3, 0)),
+            "b": torch.randn(5_000_001),
+            **{
+                f"small.{i}": torch.full((i % 7,), i, dtype=torch.int16)
+                for i in range(1000)
+            },
+        }
+        self.assertSavedAsSave(data, metadata={"format": "pt"})
+        self.assertSavedAsSave({})
+        self.assertSavedAsSave({"empty": torch.zeros(0)})
+
+    @unittest.skipUnless(os.path.isdir("/dev/shm"), "no tmpfs at /dev/shm")
+    def test_save_file_on_tmpfs(self):
+        self.assertSavedAsSave({"a": torch.randn(3 << 20)}, directory="/dev/shm")
+
+    @unittest.skipUnless(sys.platform == "linux", "the parallel save is Linux only")
+    def test_save_file_permissions(self):
+        def mode(path):
+            return os.stat(path).st_mode & 0o777
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "model.safetensors")
+            plain = os.path.join(d, "plain")
+            open(plain, "w").close()
+
+            save_file({"w": torch.zeros(4)}, path)
+            self.assertEqual(mode(path), mode(plain))
+
+            os.chmod(path, 0o640)
+            save_file({"w": torch.ones(4)}, path)
+            self.assertEqual(mode(path), 0o640)
+
+    def test_save_file_over_a_mapped_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.safetensors")
+            save_file({"a": torch.zeros(1 << 20)}, path)
+            mapped = load_file(path)
+            save_file({"a": torch.ones(1 << 20)}, path)
+            self.assertTrue(torch.equal(mapped["a"], torch.zeros(1 << 20)))
+            self.assertTrue(torch.equal(load_file(path)["a"], torch.ones(1 << 20)))
+            self.assertEqual(os.listdir(d), ["out.safetensors"])
+
+    @unittest.skipIf(not torch.cuda.is_available(), "Cuda is not available")
+    def test_save_file_from_cuda(self):
+        # CUDA tensors next to host ones, across the 16 MiB blocks the file is
+        # written in, one written by work still queued on the current stream
+        devices = [f"cuda:{i}" for i in range(min(torch.cuda.device_count(), 2))]
+        data = {
+            "host": torch.randn(1000),
+            "empty": torch.zeros((3, 0), device=devices[0]),
+            **{
+                f"t{i}": torch.randn(5_000_001, device=d)
+                for i, d in enumerate(devices * 2)
+            },
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.safetensors")
+            # a first save from the device sets up what may wait for it
+            save_file({"warm": torch.zeros(1, device=devices[0])}, path)
+            late = torch.zeros(1 << 20, device=devices[0])
+            torch.cuda._sleep(2_000_000_000)
+            data["late"] = late.fill_(7)
+            save_file(data, path, metadata={"format": "pt"})
+            with open(path, "rb") as f:
+                written = f.read()
+        expected = save(
+            {k: v.cpu() for k, v in data.items()}, metadata={"format": "pt"}
+        )
+        self.assertEqual(written, expected)
+
+    def test_serialize_rejects_device_memory(self):
+        spec = TensorSpec.cuda(
+            dtype="float32", shape=[1], owner=None, data_ptr=8, device=0
+        )
+        self.assertEqual(spec.device, 0)
+        with self.assertRaises(SafetensorError):
+            serialize({"a": spec})
 
     def test_disjoint_tensors_shared_storage(self):
         A = torch.zeros((10, 10))
@@ -302,9 +423,7 @@ class TorchTestCase(unittest.TestCase):
         not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
         "MPS is not available",
     )
-    @unittest.skipIf(
-        not hasattr(torch, "float4_e2m1fn_x2"), "float4_e2m1fn_x2 requires torch 2.8"
-    )
+    @requires_fp4
     def test_mps_fp4(self):
         # Packed dtype: safetensors records the logical element count, torch
         # stores it at half the last-dim length. The MPS loader must halve the

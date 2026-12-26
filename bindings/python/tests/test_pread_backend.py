@@ -145,6 +145,67 @@ class PreadBackendTests(unittest.TestCase):
             if a.numel() > 0:
                 self.assertTrue(_tensors_equal(a.cpu(), b.cpu()), k)
 
+    def test_load_file_reads_cold_and_cached(self):
+        # tensors across the 16 MiB chunks the file is read in, at odd offsets,
+        # one empty, read with nothing cached then from the page cache
+        sizes = [3, 17 * MIB + 5, 0, 1001, 40 * MIB + 3]
+        tensors = {
+            f"t{i}": ((torch.arange(n) * 7 + i * 31) % 251).to(torch.uint8)
+            for i, n in enumerate(sizes)
+        }
+        path = os.path.join(self.tempdir.name, "chunks.safetensors")
+        save_file(tensors, path)
+        # dropping the file from the page cache takes posix_fadvise
+        for cold in [True, False] if hasattr(os, "posix_fadvise") else [False]:
+            if cold:
+                fd = os.open(path, os.O_RDONLY)
+                os.fsync(fd)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                os.close(fd)
+            got = load_file_pt(path, backend="pread")
+            self.assertEqual(list(got), list(tensors))
+            for k, v in tensors.items():
+                self.assertTrue(torch.equal(got[k], v), f"{k}, cold {cold}")
+
+    @unittest.skipIf(
+        sys.platform not in ("linux", "darwin") or sys.byteorder == "big",
+        "reads in parallel on Linux and macOS",
+    )
+    def test_load_file_reads_large_files_in_parallel(self):
+        # a file over the threshold is read in parallel into tensors torch
+        # allocates, whose storage is resizable; the per-tensor path wraps
+        # buffers that are not
+        threshold = 2 * MIB
+        for size, parallel in [(threshold, False), (threshold + 4, True)]:
+            path = os.path.join(self.tempdir.name, f"{size}.safetensors")
+            save_file({"t": torch.zeros(size // 4)}, path)
+            t = load_file_pt(path, backend="pread")["t"]
+            self.assertEqual(t.untyped_storage().resizable(), parallel)
+
+    @unittest.skipIf(
+        sys.platform not in ("linux", "darwin") or sys.byteorder == "big",
+        "reads in parallel on Linux and macOS",
+    )
+    def test_load_file_parallel_read_honors_cpu_device(self):
+        path = os.path.join(self.tempdir.name, "large.safetensors")
+        expected = torch.zeros(2 * MIB + 1, dtype=torch.uint8)
+        save_file({"t": expected}, path)
+
+        # Check the destination before a parallel read can write to a meta tensor.
+        data_ptr = torch.Tensor.data_ptr
+
+        def cpu_data_ptr(tensor):
+            self.assertEqual(tensor.device.type, "cpu")
+            return data_ptr(tensor)
+
+        with (
+            torch.device("meta"),
+            mock.patch.object(torch.Tensor, "data_ptr", cpu_data_ptr),
+        ):
+            t = load_file_pt(path, device="cpu", backend="pread")["t"]
+        self.assertEqual(t.device.type, "cpu")
+        self.assertTrue(torch.equal(t, expected))
+
     def test_get_slice(self):
         with safe_open(self.path, framework="pt", device="cpu", backend="pread") as f:
             slice_obj = f.get_slice("fp32_2d")
@@ -206,7 +267,7 @@ class PreadBackendTests(unittest.TestCase):
     def test_prefetch_works_from_any_backend(self):
         # the backend only decides how get_slice reads; a loader opens its own reads
         with safe_open(self.path, framework="pt", device="cpu", backend="mmap") as f:
-            with self.assertRaisesRegex(Exception, "cuda devices, not cpu"):
+            with self.assertRaisesRegex(Exception, "devices, not cpu"):
                 f.prefetch()
 
     def test_prefetch_requires_pt(self):
@@ -287,7 +348,7 @@ class PreadBackendTests(unittest.TestCase):
         with safe_open(
             self.path, framework="pt", device="cuda:0", backend="pread"
         ) as f:
-            with self.assertRaisesRegex(Exception, "cuda devices, not cpu"):
+            with self.assertRaisesRegex(Exception, "devices, not cpu"):
                 f.prefetch(device="cpu")
 
     def test_prefetch_loader_is_exported(self):
@@ -309,6 +370,81 @@ class PreadBackendTests(unittest.TestCase):
                 self.assertEqual(got.dtype, expected.dtype, k)
                 self.assertEqual(got.shape, expected.shape, k)
                 np.testing.assert_array_equal(got, expected)
+
+
+@unittest.skipUnless(
+    torch.backends.mps.is_available()
+    and tuple(int(n) for n in torch.__version__.split(".")[:2]) >= (2, 9),
+    "needs MPS and torch 2.9",
+)
+class PrefetchMpsTests(unittest.TestCase):
+    """`prefetch` to MPS: tensors on Metal buffers the loader fills."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tempdir.name, "tiny.safetensors")
+        save_file(SOURCE_TENSORS, self.path)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_tensors_match_source(self):
+        for backend in ("mmap", "pread"):
+            with safe_open(
+                self.path, framework="pt", device="mps", backend=backend
+            ) as f:
+                with f.prefetch() as loader:
+                    loaded = dict(loader)
+            self.assertEqual(set(loaded), set(SOURCE_TENSORS))
+            for name, expected in SOURCE_TENSORS.items():
+                self.assertEqual(loaded[name].device.type, "mps", name)
+                self.assertEqual(loaded[name].dtype, expected.dtype, name)
+                self.assertEqual(loaded[name].shape, expected.shape, name)
+                self.assertTrue(_tensors_equal(loaded[name].cpu(), expected), name)
+
+    def test_plan_rows_match_source(self):
+        plan = {
+            "fp32_2d": slice(1, 3),
+            "fp16_3d": (slice(None), [0, 2]),
+            "i64_1d": None,
+        }
+        with safe_open(self.path, framework="pt") as f:
+            with f.prefetch(plan, device="mps") as loader:
+                rows = loader.take("fp32_2d")
+                with self.assertRaisesRegex(Exception, "already delivered"):
+                    loader.take("fp32_2d")
+                with self.assertRaisesRegex(Exception, "not in the prefetch plan"):
+                    loader.take("bf16_2d")
+                rest = dict(loader)
+        self.assertTrue(torch.equal(rows.cpu(), SOURCE_TENSORS["fp32_2d"][1:3]))
+        self.assertEqual(set(rest), {"fp16_3d", "i64_1d"})
+        self.assertTrue(
+            torch.equal(rest["fp16_3d"].cpu(), SOURCE_TENSORS["fp16_3d"][:, [0, 2]])
+        )
+        self.assertTrue(torch.equal(rest["i64_1d"].cpu(), SOURCE_TENSORS["i64_1d"]))
+
+    def test_tensors_larger_than_a_chunk(self):
+        # several 16 MiB chunks per tensor, and chunks that span two tensors
+        big = os.path.join(self.tempdir.name, "big.safetensors")
+        source = {
+            f"t{i}": torch.arange((5 + i) << 20, dtype=torch.float32) + i
+            for i in range(4)
+        }
+        save_file(source, big)
+        with safe_open(big, framework="pt", device="mps") as f:
+            with f.prefetch(threads=4) as loader:
+                loaded = dict(loader)
+        for name, expected in source.items():
+            self.assertTrue(torch.equal(loaded[name].cpu(), expected), name)
+
+    def test_closing_releases_the_tensors_not_taken(self):
+        with safe_open(self.path, framework="pt", device="mps") as f:
+            loader = f.prefetch()
+            taken = loader.take("fp32_2d")
+            loader.close()
+            with self.assertRaisesRegex(Exception, "closed"):
+                loader.take("i64_1d")
+        self.assertTrue(torch.equal(taken.cpu(), SOURCE_TENSORS["fp32_2d"]))
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Cuda is not available")

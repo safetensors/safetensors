@@ -15,6 +15,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "safetensors/**"
       - "bindings/python/**"
       - "README.md"
