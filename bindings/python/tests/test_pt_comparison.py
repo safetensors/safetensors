@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 
@@ -67,6 +68,18 @@ class TorchTestCase(unittest.TestCase):
             out,
             b'@\x00\x00\x00\x00\x00\x00\x00{"test":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}}    \x10@\x80?\x80?\x80?',
         )
+
+    def test_big_endian_load_from_bytes(self):
+        tensors = {
+            "bf16": torch.tensor([1.0, -2.25], dtype=torch.bfloat16),
+            "complex": torch.tensor([1.5 - 2j], dtype=torch.complex64),
+        }
+        # Exercise both byte swaps even on a little-endian host.
+        with mock.patch("safetensors.torch.sys", byteorder="big"):
+            loaded = load(save(tensors))
+        for name, expected in tensors.items():
+            self.assertEqual(loaded[name].dtype, expected.dtype)
+            self.assertTrue(torch.equal(loaded[name], expected))
 
     def test_odd_dtype(self):
         data = {
