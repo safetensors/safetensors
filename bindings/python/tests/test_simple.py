@@ -1,6 +1,7 @@
 import errno
 import importlib
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9,13 +10,18 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
-from safetensors import SafetensorError, TensorSpec, deserialize, safe_open, serialize
+from safetensors import (
+    SafetensorError,
+    TensorSpec,
+    deserialize,
+    safe_open,
+    serialize,
+    serialize_file,
+)
 from safetensors.numpy import load, load_file, save, save_file
-from safetensors.torch import _find_shared_tensors
+from safetensors.torch import _find_shared_tensors, storage_ptr, storage_size
 from safetensors.torch import load_file as load_file_pt
 from safetensors.torch import save_file as save_file_pt
-from safetensors.torch import storage_ptr, storage_size
 
 
 def test_safetensor_error_module_is_importable():
@@ -270,6 +276,85 @@ class TestCase(unittest.TestCase):
 
         shared_tensors = _find_shared_tensors({"m": m, "n": n})
         self.assertEqual(shared_tensors, [{"m"}, {"n"}])
+
+    def test_numpy_fp8_roundtrip(self):
+        try:
+            import ml_dtypes
+        except ImportError:
+            self.skipTest("ml_dtypes not installed")
+
+        fp8_names = (
+            "float8_e4m3fn",
+            "float8_e4m3fnuz",
+            "float8_e5m2",
+            "float8_e5m2fnuz",
+            "float8_e8m0fnu",
+        )
+        raw = np.array([[0x38, 0xB8], [0x80, 0x7E]], dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in fp8_names:
+                dt = getattr(ml_dtypes, name, None)
+                if dt is None:
+                    continue
+                arr = raw.view(dt)
+                empty = np.empty((0, 2), dtype=dt)
+                path = os.path.join(tmpdir, f"{name}.safetensors")
+                save_file({"w": arr, "empty": empty}, path)
+                for backend in ("mmap", "pread"):
+                    loaded = load_file(path, backend=backend)
+                    self.assertEqual(loaded["w"].dtype, np.dtype(dt))
+                    self.assertEqual(loaded["w"].tobytes(), arr.tobytes())
+                    self.assertEqual(loaded["empty"].dtype, np.dtype(dt))
+                    self.assertEqual(loaded["empty"].shape, (0, 2))
+                    with safe_open(path, framework="np", backend=backend) as f:
+                        sliced = f.get_slice("w")[:, 1:]
+                    self.assertEqual(sliced.dtype, np.dtype(dt))
+                    self.assertEqual(sliced.tobytes(), arr[:, 1:].tobytes())
+
+            # >2 MiB exercises the parallel CPU reader (`get_tensors_read_cpu`)
+            large = (
+                np.arange(2048 * 1025, dtype=np.uint8)
+                .reshape(2048, 1025)
+                .view(ml_dtypes.float8_e4m3fn)
+            )
+            large_path = os.path.join(tmpdir, "large_fp8.safetensors")
+            save_file({"large": large}, large_path)
+            for backend in ("mmap", "pread"):
+                loaded = load_file(large_path, backend=backend)
+                self.assertEqual(
+                    loaded["large"].dtype, np.dtype(ml_dtypes.float8_e4m3fn)
+                )
+                self.assertEqual(loaded["large"].tobytes(), large.tobytes())
+
+    def test_numpy_fp8_unregistered_raises(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "fp8.safetensors")
+            spec = TensorSpec(
+                dtype="float8_e4m3fn",
+                shape=[2, 2],
+                data=np.array([0x38, 0xB8, 0x80, 0x7E], dtype=np.uint8),
+            )
+            serialize_file({"w": spec}, path)
+            script = (
+                "import sys\n"
+                "from safetensors import safe_open\n"
+                "assert 'ml_dtypes' not in sys.modules\n"
+                "for backend in ('mmap', 'pread'):\n"
+                "   with safe_open(sys.argv[1], framework='np', backend=backend) as f:\n"
+                "       for fn in (lambda: f.get_tensor('w'), lambda: f.get_slice('w')[:, 1:]):\n"
+                "           try:\n"
+                "               fn()\n"
+                "           except TypeError:\n"
+                "               pass\n"
+                "           else:\n"
+                "               raise AssertionError('expected TypeError')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script, path],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class WindowsTestCase(unittest.TestCase):
