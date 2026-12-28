@@ -8,6 +8,7 @@ from ._safetensors_rust import (  # noqa: F401
     TensorSpec,
     __version__,
     deserialize,
+    file_layout,
     safe_open,
     _safe_open_handle,
     serialize,

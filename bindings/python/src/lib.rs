@@ -403,26 +403,119 @@ fn serialize_file(
         .map_err(|e| e.to_string());
         written.map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
     })?;
+    py_file_layout(py, layout, |name| {
+        let spec = tensor_dict[name].get();
+        (spec.dtype, spec.shape.clone())
+    })
+}
+
+/// The Python [`FileLayout`] of `layout`, with the dtype and shape of each tensor from `describe`
+fn py_file_layout(
+    py: Python<'_>,
+    layout: safetensors::tensor::FileLayout,
+    describe: impl Fn(&str) -> (Dtype, Vec<usize>),
+) -> PyResult<FileLayout> {
     let tensors = PyDict::new(py);
     for (name, range) in layout.tensors {
-        let spec = tensor_dict[&name].get();
+        let (dtype, shape) = describe(&name);
         let meta = TensorMeta {
-            dtype: spec.dtype.to_string(),
-            shape: spec.shape.clone(),
+            dtype: dtype.to_string(),
+            shape,
             data_offsets: (range.start, range.end),
         };
         tensors.set_item(name, meta)?;
     }
     Ok(FileLayout {
+        header: PyBytes::new(py, &layout.header).unbind(),
         data_offset: layout.header.len(),
         tensors: tensors.unbind(),
     })
 }
 
-/// Where a file written by `serialize_file` holds its tensors.
+/// A tensor's dtype and shape, without its data: what `file_layout` needs
+struct Described {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    len: usize,
+}
+
+impl View for &Described {
+    fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        unreachable!("file_layout does not read tensor data")
+    }
+
+    fn data_len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Computes the layout of the file `serialize_file` writes, from the tensors'
+/// dtypes and shapes alone: no tensor data is needed or read.
+///
+/// The file is `header` followed by the data section, in which each tensor's bytes
+/// are at its `data_offsets`. This lets a caller write the file itself, for
+/// instance with its own I/O: if it writes each tensor's bytes, little-endian and
+/// C-contiguous, at `data_offset + start`, the file is the one `serialize_file` writes.
+///
+/// Args:
+///     tensors (`Dict[str, Tuple[str, Sequence[int]]]`):
+///         Mapping of tensor name to its `(dtype, shape)`, as passed to
+///         `TensorSpec`: the dtype is its constructor name (`"float32"`, not the
+///         header's `"F32"`) and the shape is the constructor's, so the last
+///         dimension of a `float4_e2m1fn_x2` tensor, which holds two values per
+///         element, is doubled in the header. e.g.:
+///             {"tensor_name": ("float32", [2, 3])}
+///     metadata (`Dict[str, str]`, *optional*):
+///         The optional purely text annotations
+///
+/// Returns:
+///     (`FileLayout`):
+///         The header, the offset where the data section starts, and where the
+///         file holds each tensor. The `dtype` and `shape` of a `TensorMeta` are
+///         the header's (`"F32"`, the doubled F4 shape): they are not input to
+///         `file_layout`.
+#[pyfunction]
+#[pyo3(signature = (tensors, metadata=None))]
+fn file_layout(
+    py: Python<'_>,
+    tensors: HashMap<String, (String, Vec<usize>)>,
+    metadata: Option<HashMap<String, String>>,
+) -> PyResult<FileLayout> {
+    let mut described = HashMap::with_capacity(tensors.len());
+    for (name, (dtype, shape)) in tensors {
+        let (dtype, shape, len) = spec_layout(&dtype, shape).map_err(|e| {
+            SafetensorError::new_err(format!("Error in the layout of {name}: {}", e.value(py)))
+        })?;
+        described.insert(name, Described { dtype, shape, len });
+    }
+    let layout = py
+        .detach(|| {
+            safetensors::tensor::file_layout(
+                described.iter().map(|(k, v)| (k.as_str(), v)),
+                metadata,
+            )
+        })
+        .map_err(|e| SafetensorError::new_err(format!("Error in the layout: {e}")))?;
+    py_file_layout(py, layout, |name| {
+        let tensor = &described[name];
+        (tensor.dtype, tensor.shape.clone())
+    })
+}
+
+/// Where a file written by `serialize_file`, or described to `file_layout`, holds its tensors.
 #[pyclass(frozen, get_all)]
 pub struct FileLayout {
-    /// Where the data section starts in the file
+    /// The bytes before the tensor data: the 8-byte length of the JSON header, then the header
+    header: Py<PyBytes>,
+    /// Where the data section starts in the file: the length of `header`
     data_offset: usize,
     /// Each tensor's header entry by name, in file order
     tensors: Py<PyDict>,
@@ -2455,6 +2548,11 @@ impl Open {
         }
     }
 
+    /// Where the data section starts in the file.
+    pub fn data_offset(&self) -> usize {
+        self.offset
+    }
+
     /// A tensor's header entry.
     pub fn get_tensor_meta(&self, name: &str) -> PyResult<TensorMeta> {
         let info = self.metadata.info(name).ok_or_else(|| {
@@ -2647,6 +2745,18 @@ impl safe_open {
     ///         The name of the tensors contained in that file
     pub fn keys(&self) -> PyResult<Vec<String>> {
         self.inner()?.keys()
+    }
+
+    /// Returns where the data section starts in the file: the length of the
+    /// 8-byte header length and the header. A tensor's bytes are in
+    /// `[data_offset + start, data_offset + end)` of the file, for the
+    /// `(start, end)` `data_offsets` that `get_tensor_meta` returns.
+    ///
+    /// Returns:
+    ///     (`int`):
+    ///         The offset of the data section
+    pub fn data_offset(&self) -> PyResult<usize> {
+        Ok(self.inner()?.data_offset())
     }
 
     /// Returns a tensor's header entry without reading any data.
@@ -3739,6 +3849,18 @@ impl _safe_open_handle {
         self.inner()?.keys()
     }
 
+    /// Returns where the data section starts in the file: the length of the
+    /// 8-byte header length and the header. A tensor's bytes are in
+    /// `[data_offset + start, data_offset + end)` of the file, for the
+    /// `(start, end)` `data_offsets` that `get_tensor_meta` returns.
+    ///
+    /// Returns:
+    ///     (`int`):
+    ///         The offset of the data section
+    pub fn data_offset(&self) -> PyResult<usize> {
+        Ok(self.inner()?.data_offset())
+    }
+
     /// Returns a tensor's header entry without reading any data.
     ///
     /// Args:
@@ -3827,6 +3949,7 @@ impl _safe_open_handle {
 fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serialize, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_file, m)?)?;
+    m.add_function(wrap_pyfunction!(file_layout, m)?)?;
     m.add_function(wrap_pyfunction!(deserialize, m)?)?;
     m.add_class::<TensorStream>()?;
     m.add_class::<PrefetchLoader>()?;

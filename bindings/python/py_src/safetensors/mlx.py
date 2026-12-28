@@ -71,9 +71,9 @@ def save_file(
             support direct writes always go through the cache. Linux only.
 
     Returns:
-        `FileLayout`: where the file holds each tensor: `data_offset`, the start of
-        the data section, and `tensors`, each tensor's dtype, shape and offsets
-        within that section, by name, in file order.
+        `FileLayout`: where the file holds each tensor: `header`, the bytes before the
+        data section, `data_offset`, the start of the data section, and `tensors`, each
+        tensor's dtype, shape and offsets within that section, by name, in file order.
 
     Example:
 

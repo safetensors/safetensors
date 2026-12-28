@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -27,6 +29,16 @@ class ReadmeTestCase(unittest.TestCase):
                 for key in g.keys():
                     loaded[key] = g.get_tensor(key)
         self.assertTensorEqual(tensors, loaded, np.allclose)
+
+    def test_data_offset(self):
+        tensors = {"a": np.zeros((2, 2)), "b": np.zeros((2, 3), dtype=np.uint8)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "offset_np.safetensors")
+            layout = save_file(tensors, path)
+            with open(path, "rb") as f:
+                with _safe_open_handle(f, framework="np", device="cpu") as g:
+                    self.assertEqual(g.data_offset(), layout.data_offset)
 
     def test_fsspec(self):
         import fsspec

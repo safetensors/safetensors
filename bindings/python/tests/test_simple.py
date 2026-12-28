@@ -10,7 +10,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from safetensors import SafetensorError, TensorSpec, deserialize, safe_open, serialize
+from safetensors import (
+    SafetensorError,
+    TensorSpec,
+    deserialize,
+    file_layout,
+    safe_open,
+    serialize,
+    serialize_file,
+)
 from safetensors.numpy import load, load_file, save, save_file
 from safetensors.torch import _find_shared_tensors
 from safetensors.torch import load_file as load_file_pt
@@ -177,6 +185,133 @@ class TestCase(unittest.TestCase):
                     raw[layout.data_offset + start : layout.data_offset + end],
                     little_endian.tobytes(),
                 )
+
+    def test_save_file_layout_has_the_header(self):
+        tensors = {
+            "b": np.arange(6, dtype=np.float32).reshape(2, 3),
+            "a": np.arange(4, dtype=np.int64),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "header.safetensors")
+            layout = save_file(tensors, path)
+            raw = Path(path).read_bytes()
+        self.assertIsInstance(layout.header, bytes)
+        self.assertEqual(layout.data_offset, len(layout.header))
+        self.assertEqual(raw[: layout.data_offset], layout.header)
+
+    def test_file_layout_is_the_layout_of_serialize_file(self):
+        # the file orders tensors by dtype, then by name: `file_layout` has to as well
+        arrays = {
+            "w": (np.arange(12, dtype=np.float32).reshape(3, 4), "float32"),
+            "ids": (np.arange(5, dtype=np.int64), "int64"),
+            "mask": (np.array([True, False, True]), "bool"),
+            "bytes": (np.arange(7, dtype=np.uint8), "uint8"),
+            "empty": (np.zeros((0, 4), dtype=np.float16), "float16"),
+            "one": (np.array([3.0], dtype=np.float64), "float64"),
+        }
+        metadata = {"format": "pt", "note": "x"}
+        specs = {
+            name: TensorSpec(dtype=dtype, shape=list(array.shape), data=array)
+            for name, (array, dtype) in arrays.items()
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "layout.safetensors")
+            written = serialize_file(specs, path, metadata)
+            raw = Path(path).read_bytes()
+        layout = file_layout(
+            {
+                name: (dtype, list(array.shape))
+                for name, (array, dtype) in arrays.items()
+            },
+            metadata,
+        )
+        self.assertEqual(layout.header, written.header)
+        self.assertEqual(
+            layout.header, serialize(specs, metadata)[: layout.data_offset]
+        )
+        self.assertEqual(raw[: layout.data_offset], layout.header)
+        self.assertEqual(layout.data_offset, written.data_offset)
+        self.assertEqual(list(layout.tensors), list(written.tensors))
+        for name, meta in layout.tensors.items():
+            other = written.tensors[name]
+            self.assertEqual(
+                (meta.dtype, meta.shape, meta.data_offsets),
+                (other.dtype, other.shape, other.data_offsets),
+            )
+            start, end = meta.data_offsets
+            self.assertEqual(
+                raw[layout.data_offset + start : layout.data_offset + end],
+                arrays[name][0].tobytes(),
+            )
+        self.assertEqual(
+            len(raw),
+            layout.data_offset
+            + max(m.data_offsets[1] for m in layout.tensors.values()),
+        )
+
+    def test_file_layout_accepts_tuples_and_no_tensors(self):
+        self.assertEqual(
+            file_layout({"a": ("float32", (2, 3))}).tensors["a"].shape, [2, 3]
+        )
+        empty = file_layout({})
+        self.assertEqual(empty.tensors, {})
+        self.assertEqual(empty.header, serialize({})[: empty.data_offset])
+
+    def test_file_layout_doubles_the_last_dim_of_packed_dtypes(self):
+        layout = file_layout({"fp4": ("float4_e2m1fn_x2", [2, 3])})
+        meta = layout.tensors["fp4"]
+        self.assertEqual(meta.dtype, "F4")
+        self.assertEqual(meta.shape, [2, 6])
+        self.assertEqual(meta.data_offsets, (0, 6))
+        # the same header as the file `serialize_file` writes for such a tensor
+        spec = TensorSpec(
+            dtype="float4_e2m1fn_x2", shape=[2, 3], data=np.zeros(6, dtype=np.uint8)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fp4.safetensors")
+            written = serialize_file({"fp4": spec}, path)
+            self.assertEqual(
+                Path(path).read_bytes()[: layout.data_offset], layout.header
+            )
+        self.assertEqual(written.header, layout.header)
+        # what `TensorMeta` holds is the header's: it is not input to `file_layout`
+        with self.assertRaises(SafetensorError):
+            file_layout({"fp4": (meta.dtype, meta.shape)})
+
+    def test_file_layout_errors(self):
+        with self.assertRaises(SafetensorError) as cm:
+            file_layout({"weird": ("complex-ish", [1])})
+        self.assertIn("weird", str(cm.exception))
+        with self.assertRaises(TypeError):
+            file_layout({"a": "float32"})
+        with self.assertRaises(OverflowError):
+            file_layout({"a": ("float32", [-1])})
+        with self.assertRaises((SafetensorError, OverflowError)) as cm:
+            file_layout({"huge": ("float32", [2**62, 2**62])})
+        self.assertIn("huge", str(cm.exception))
+
+    def test_safe_open_data_offset(self):
+        tensors = {
+            "b": np.arange(6, dtype=np.float32).reshape(2, 3),
+            "a": np.arange(4, dtype=np.int64),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "offset.safetensors")
+            layout = save_file(tensors, path)
+            raw = Path(path).read_bytes()
+            for backend in ("mmap", "pread"):
+                with safe_open(path, framework="np", backend=backend) as f:
+                    self.assertEqual(f.data_offset(), layout.data_offset)
+                    for name, array in tensors.items():
+                        start, end = f.get_tensor_meta(name).data_offsets
+                        # the file is little-endian whatever the platform is
+                        little_endian = array.astype(array.dtype.newbyteorder("<"))
+                        self.assertEqual(
+                            raw[f.data_offset() + start : f.data_offset() + end],
+                            little_endian.tobytes(),
+                        )
+                with self.assertRaises(SafetensorError):
+                    f.data_offset()  # closed
 
     def test_serialization_no_big_endian(self):
         # Big endian tensor
