@@ -256,3 +256,147 @@ fn get_pool(
     }
     Ok(pool.get().unwrap().clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, atomic::AtomicUsize};
+
+    fn failure(msg: &str) -> CudaError {
+        CudaError {
+            code: 1,
+            msg: msg.into(),
+        }
+    }
+
+    #[test]
+    fn scatter_reports_the_original_failure_after_successful_sync() {
+        let pool = SlabPool::host(1, 64);
+        let staged = Staged::new(pool.acquire().unwrap(), 0, 0..4);
+        let result = finish_scatter(staged, Err(failure("enqueue")), || Ok(()));
+        assert!(matches!(result, Err(err) if err.msg == "enqueue"));
+        assert!(pool.acquire().is_ok());
+    }
+
+    #[test]
+    fn failed_scatter_and_sync_keep_both_endpoints_fenced() {
+        let pool = SlabPool::host(1, 64);
+        let staged = Staged::new(pool.acquire().unwrap(), 0, 0..4);
+        let fence =
+            finish_scatter(staged, Err(failure("record")), || Err(failure("timeout"))).unwrap();
+        for _ in 0..2 {
+            let err = fence.wait().unwrap_err().to_string();
+            assert!(err.contains("record"));
+            assert!(err.contains("timeout"));
+            let exhausted = pool.acquire().err().unwrap().to_string();
+            assert!(exhausted.contains("record") && exhausted.contains("timeout"));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_scatter_stops_its_loader_but_not_the_next_one() {
+        use byte_mover::transfer::{
+            loader::Loader,
+            memory::{Host, LoadPlan, Span},
+        };
+        use std::{fs::File, num::NonZeroUsize};
+
+        struct Device {
+            fail: bool,
+        }
+        impl Scatter for Device {
+            unsafe fn scatter(
+                &self,
+                staged: Staged,
+                copies: &[StridedCopy],
+            ) -> Result<Option<Arc<dyn Fence>>, Error> {
+                if self.fail && staged.file().start == 0 {
+                    return finish_scatter(staged, Err(failure("record")), || {
+                        Err(failure("deadline"))
+                    })
+                    .map(Some)
+                    .map_err(Error::from);
+                }
+                // SAFETY: all destinations in this test are private host buffers.
+                unsafe { Host.scatter(staged, copies) }
+            }
+        }
+
+        let pool = SlabPool::host(2, 4);
+        let file = Arc::new(File::open("Cargo.toml").unwrap());
+        let start = |fail| {
+            let plan = LoadPlan::new(
+                vec![Span { start: 0, end: 4 }, Span { start: 4, end: 8 }],
+                vec![None; 2],
+                0,
+                NonZeroUsize::new(4).unwrap(),
+            );
+            let loader = Loader::start(
+                file.clone(),
+                Some(false),
+                1,
+                plan,
+                Device { fail },
+                pool.clone(),
+                || Ok(()),
+            )
+            .unwrap();
+            let owner = Arc::new(());
+            let buffers = (0..2)
+                .map(|_| {
+                    let mut bytes = vec![0u8; 4];
+                    (bytes.as_mut_ptr() as u64, (bytes, owner.clone()))
+                })
+                .collect();
+            // SAFETY: each owner holds the four bytes of its own span.
+            unsafe { loader.feed().provide(buffers, None) }.unwrap();
+            (loader, Arc::downgrade(&owner))
+        };
+
+        let (failed, owner) = start(true);
+        // The worker must stop before claiming the second chunk, even when
+        // nobody takes the first one. Keep both diagnostics.
+        let err = failed.take(1).unwrap_err().to_string();
+        assert!(err.contains("record") && err.contains("deadline"));
+        assert!(failed.feed().stopped());
+        assert!(failed.take(0).is_err());
+        assert!(failed.close().is_empty());
+        drop(failed);
+        assert!(owner.upgrade().is_some());
+
+        let expected = include_bytes!("../../Cargo.toml");
+        for _ in 0..3 {
+            let (next, owner) = start(false);
+            assert_eq!(next.take(0).unwrap().0, &expected[..4]);
+            assert_eq!(next.take(1).unwrap().0, &expected[4..8]);
+            drop(next);
+            assert!(owner.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn pinned_pool_retries_once_across_concurrent_callers() {
+        let pool = OnceLock::new();
+        let init = Mutex::new(());
+        let attempts = AtomicUsize::new(0);
+        let allocate = || {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(failure("allocation"))
+            } else {
+                Ok(SlabPool::host(1, 64))
+            }
+        };
+        assert!(get_pool(&pool, &init, allocate).is_err());
+        let start = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let shared = get_pool(&pool, &init, allocate).unwrap();
+                    assert!(Arc::ptr_eq(&shared, pool.get().unwrap()));
+                });
+            }
+        });
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+}

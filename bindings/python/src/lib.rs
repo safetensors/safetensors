@@ -3812,6 +3812,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_takes_a_poisoned_registry() {
+        let live = Arc::new(());
+        let registry = Mutex::new(Some(vec![Weak::new(), Arc::downgrade(&live)]));
+        let result = std::panic::catch_unwind(|| {
+            let _guard = registry.lock().unwrap();
+            panic!("interrupted registration");
+        });
+        assert!(result.is_err());
+        assert!(registry.is_poisoned());
+        let taken = take_live_loaders(&registry);
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&live, &taken[0]));
+        assert!(take_live_loaders(&registry).is_empty());
+        assert!(
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn version_parse() {
         let torch_version = "1.1.1";
         let version = Version::from_string(torch_version).unwrap();
