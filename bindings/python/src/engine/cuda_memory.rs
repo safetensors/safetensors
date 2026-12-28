@@ -2,13 +2,12 @@
 //! memory as a pool [`Backing`], events as [`Fence`]s.
 
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, PoisonError,
     atomic::{AtomicU64, Ordering},
 };
 
 use super::{
     cuda::{CudaApi, CudaError, DeviceGuard, Event, Stream, api},
-    loader::Prefetch,
     memory::{Gather, Scatter, StridedCopy},
     pool::{Backing, SLAB_SIZE, SlabPool},
     transfer::{Error, Fence, Staged},
@@ -111,6 +110,42 @@ impl CudaDevice {
     }
 }
 
+// A failed enqueue or event recording can leave earlier copies in flight.
+// If synchronization also fails, neither endpoint can safely be reused.
+struct UnconfirmedCopy(String);
+
+impl Fence for UnconfirmedCopy {
+    fn check_submission(&self) -> Result<(), Error> {
+        Err(Error::Other(self.0.clone().into()))
+    }
+
+    fn wait(&self) -> Result<(), Error> {
+        self.check_submission()
+    }
+}
+
+fn finish_scatter(
+    staged: Staged,
+    recorded: Result<CudaEvent, CudaError>,
+    synchronize: impl FnOnce() -> Result<(), CudaError>,
+) -> Result<Arc<dyn Fence>, CudaError> {
+    let fence: Arc<dyn Fence> = match recorded {
+        Ok(event) => Arc::new(event),
+        Err(copy) => match synchronize() {
+            Ok(()) => return Err(copy),
+            Err(sync) => {
+                let reason = format!("{copy} (stream synchronization also failed with {sync})");
+                // An event that can never be waited on would fail every
+                // subsequent transfer that acquired this slot.
+                staged.into_slab().retire(reason.clone());
+                return Ok(Arc::new(UnconfirmedCopy(reason)));
+            }
+        },
+    };
+    staged.into_slab().release_after(fence.clone());
+    Ok(fence)
+}
+
 impl Scatter for CudaDevice {
     unsafe fn scatter(
         &self,
@@ -135,31 +170,14 @@ impl Scatter for CudaDevice {
                     ),
                 }
             });
-            let fence = issued.and_then(|()| CudaEvent::record_on(api, d, self.stream));
-            if fence.is_err() {
-                // the slab returns to the pool with `staged`: nothing may read it
-                let _ = api.stream_sync(self.stream);
-            }
-            fence
+            let recorded = issued.and_then(|()| CudaEvent::record_on(api, d, self.stream));
+            finish_scatter(staged, recorded, || api.stream_sync(self.stream))
         })?;
-        let fence: Arc<dyn Fence> = Arc::new(fence);
-        staged.into_slab().release_after(fence.clone());
         Ok(Some(fence))
     }
 
     fn allocation_end(&self, addr: u64) -> Option<u64> {
         self.api.allocation_end(addr)
-    }
-}
-
-impl Prefetch for CudaDevice {
-    fn queued(&self, stream: u64) -> Result<Option<Arc<dyn Fence>>, Error> {
-        let event = CudaEvent::record(self.api, self.device, stream as _)?;
-        Ok(Some(Arc::new(event)))
-    }
-
-    fn enter(&self) {
-        let _ = self.api.set_device(self.device);
     }
 }
 
@@ -215,16 +233,26 @@ impl Drop for Pinned {
 pub fn pinned_pool(api: &'static CudaApi) -> Result<Arc<SlabPool>, CudaError> {
     static POOL: OnceLock<Arc<SlabPool>> = OnceLock::new();
     static INIT: Mutex<()> = Mutex::new(());
-    if POOL.get().is_none() {
-        let _g = INIT.lock().unwrap();
-        if POOL.get().is_none() {
-            let size = 32 * SLAB_SIZE;
-            let ptr = api.host_alloc(size)?;
-            let _ = POOL.set(SlabPool::new(
-                Box::new(Pinned { api, ptr, size }),
-                SLAB_SIZE,
-            ));
+    get_pool(&POOL, &INIT, || {
+        let size = 32 * SLAB_SIZE;
+        let ptr = api.host_alloc(size)?;
+        Ok(SlabPool::new(
+            Box::new(Pinned { api, ptr, size }),
+            SLAB_SIZE,
+        ))
+    })
+}
+
+fn get_pool(
+    pool: &OnceLock<Arc<SlabPool>>,
+    init: &Mutex<()>,
+    allocate: impl FnOnce() -> Result<Arc<SlabPool>, CudaError>,
+) -> Result<Arc<SlabPool>, CudaError> {
+    if pool.get().is_none() {
+        let _guard = init.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.get().is_none() {
+            let _ = pool.set(allocate()?);
         }
     }
-    Ok(POOL.get().unwrap().clone())
+    Ok(pool.get().unwrap().clone())
 }

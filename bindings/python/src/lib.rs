@@ -28,7 +28,7 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
 static TORCH_MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
@@ -942,16 +942,23 @@ fn place_stream<'py>(
         .transpose()
 }
 
-/// A tensor torch could not allocate: `reason` names it, `cause` is torch's error.
+/// Allocation or submission failed. Keep torch's original exception when available.
 struct AllocFailure {
     reason: String,
-    cause: PyErr,
+    cause: Option<PyErr>,
 }
 
 impl AllocFailure {
+    fn submission(error: impl fmt::Display) -> Self {
+        Self {
+            reason: error.to_string(),
+            cause: None,
+        }
+    }
+
     fn into_pyerr(self, py: Python<'_>) -> PyErr {
         let err = SafetensorError::new_err(self.reason);
-        err.set_cause(py, Some(self.cause));
+        err.set_cause(py, self.cause);
         err
     }
 }
@@ -1021,14 +1028,16 @@ impl Allocation {
 
     /// Allocates the next tensors, on the current stream where there is one, until
     /// the first `target` planned bytes have a destination or the batch is full.
-    fn batch(
+    fn provide_batch(
         &mut self,
         py: Python<'_>,
         target: usize,
-    ) -> Result<Vec<(u64, Py<PyAny>)>, AllocFailure> {
+        feed: &Feed<Py<PyAny>>,
+        stream: u64,
+    ) -> Result<(), AllocFailure> {
         let torch = get_module(py, &TORCH_MODULE).map_err(|cause| AllocFailure {
             reason: "torch is not imported".into(),
-            cause,
+            cause: Some(cause),
         })?;
         let place = self.place;
         // one device object for the batch: torch parses a device string at every call
@@ -1044,7 +1053,7 @@ impl Allocation {
             .transpose()
             .map_err(|cause: PyErr| AllocFailure {
                 reason: format!("cannot allocate on {place}: {cause}"),
-                cause,
+                cause: Some(cause),
             })?;
         let mut dsts = Vec::new();
         let first = self.before[self.next];
@@ -1101,13 +1110,17 @@ impl Allocation {
                             "cannot allocate {} ({size} bytes) on {place}: {cause}",
                             meta.name
                         ),
-                        cause,
+                        cause: Some(cause),
                     });
                 }
             }
             self.next += 1;
         }
-        Ok(dsts)
+        let ready = engine::queued(place, stream).map_err(AllocFailure::submission)?;
+        // SAFETY: each freshly allocated tensor has the planned size and owns
+        // its storage. The workers wait for previous uses on the allocating
+        // stream before writing. Hand-out only happens after the copy.
+        unsafe { feed.provide(dsts, ready) }.map_err(|(e, _)| AllocFailure::submission(e))
     }
 }
 
@@ -1133,7 +1146,11 @@ impl Background {
     /// waits without the GIL. The tensors not taken stay with the loader.
     fn halt(&self, py: Python<'_>) {
         self.stop.store(true, Ordering::Release);
-        let thread = self.thread.lock().unwrap().take();
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         py.detach(|| {
             // wakes the allocator thread
             self.feed.stop();
@@ -1157,16 +1174,28 @@ impl Background {
         if std::thread::current().name() == Some(ALLOCATOR_THREAD) {
             return;
         }
-        let mut exited = self.exited.lock().unwrap();
+        let mut exited = self.exited.lock().unwrap_or_else(PoisonError::into_inner);
         while !*exited {
-            exited = self.exit.wait(exited).unwrap();
+            exited = self
+                .exit
+                .wait(exited)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
-    /// `msg` as a `SafetensorError`, caused by the allocation failure if any. That
-    /// failure is reported once the tensors not taken are released.
-    fn error(&self, py: Python<'_>, e: &LoaderError, msg: String) -> PyErr {
-        let err = SafetensorError::new_err(msg);
+    /// Attach the original allocation error once the untaken tensors are released.
+    fn error(&self, py: Python<'_>, e: LoaderError, name: Option<&str>) -> PyErr {
+        let message = match &e {
+            #[cfg(unix)]
+            LoaderError::AlreadyDelivered => String::from(
+                "tensor already delivered (prefetch hands each tensor out once, via take or iteration)",
+            ),
+            _ => e.to_string(),
+        };
+        let err = SafetensorError::new_err(match name {
+            Some(name) => format!("{name}: {message}"),
+            None => message,
+        });
         if let (true, Some(cause)) = (e.is_failure(), self.error.get()) {
             // the allocator thread releases them before it exits
             py.detach(|| self.wait_exited());
@@ -1178,9 +1207,21 @@ impl Background {
 
 /// Every loader started in this process, for [`halt_prefetch_loaders`]; `None`
 /// once it ran
-static LIVE_LOADERS: Mutex<Option<Vec<Weak<Background>>>> = Mutex::new(Some(Vec::new()));
+type LiveLoaders<T> = Mutex<Option<Vec<Weak<T>>>>;
+static LIVE_LOADERS: LiveLoaders<Background> = Mutex::new(Some(Vec::new()));
 static ATEXIT_HOOK: PyOnceLock<()> = PyOnceLock::new();
 static HOOK_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Take the registry before stopping any loader. The hook must still run
+/// after a panic while registering or pruning weak references.
+fn take_live_loaders<T>(registry: &LiveLoaders<T>) -> Vec<Arc<T>> {
+    let entries = registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .unwrap_or_default();
+    entries.iter().filter_map(Weak::upgrade).collect()
+}
 
 /// Registered with `atexit`: no allocator thread may reach for the GIL once the
 /// interpreter finalizes, so stop them, and the workers, before.
@@ -1190,14 +1231,7 @@ fn halt_prefetch_loaders(py: Python<'_>) {
     if std::process::id() != HOOK_PID.load(Ordering::Relaxed) {
         return;
     }
-    let live: Vec<_> = LIVE_LOADERS
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
+    let live = take_live_loaders(&LIVE_LOADERS);
     for background in live {
         background.halt(py);
     }
@@ -1244,18 +1278,12 @@ fn allocate_ahead(background: Arc<Background>, mut alloc: Allocation) {
                     return false;
                 }
             }
-            match alloc.batch(py, target) {
-                Ok(dsts) => match bg.feed.provide(dsts, bg.stream_raw) {
-                    Ok(()) => true,
-                    Err((e, dsts)) => {
-                        drop(dsts);
-                        bg.feed.fail(e.to_string()); // no-op once closed
-                        failed = true;
-                        false
-                    }
-                },
+            match alloc.provide_batch(py, target, &bg.feed, bg.stream_raw) {
+                Ok(()) => true,
                 Err(AllocFailure { reason, cause }) => {
-                    let _ = bg.error.set(cause);
+                    if let Some(cause) = cause {
+                        let _ = bg.error.set(cause);
+                    }
                     bg.feed.fail(reason);
                     failed = true;
                     false
@@ -1278,7 +1306,10 @@ struct Exited<'a>(&'a Background);
 
 impl Drop for Exited<'_> {
     fn drop(&mut self) {
-        *self.0.exited.lock().unwrap() = true;
+        if std::thread::panicking() {
+            self.0.feed.fail("prefetch allocator panicked".into());
+        }
+        *self.0.exited.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.0.exit.notify_all();
     }
 }
@@ -1323,8 +1354,8 @@ impl PrefetchLoader {
             SafetensorError::new_err(format!("tensor {name} is not in the prefetch plan"))
         })?;
         let current = place_stream(py, self.place)?;
-        let taken = py.detach(|| self.loader.take_tensor(idx));
-        let tensor = taken.map_err(|e| self.background.error(py, &e, format!("{name}: {e}")))?;
+        let taken = py.detach(|| self.loader.take(idx));
+        let tensor = taken.map_err(|e| self.background.error(py, e, Some(name)))?;
         hand_out(py, tensor, current, self.alloc_stream)
     }
 
@@ -1706,21 +1737,16 @@ impl Open {
         // the workers start on the first, the rest from the allocator thread
         let names: Vec<String> = metas.iter().map(|m| m.name.clone()).collect();
         let file = self.file.clone();
-        let loader = match place {
-            Place::Cuda(device) => Loader::load(
-                file,
-                direct,
-                self.offset,
-                device,
-                threads,
-                spans,
-                strided_copies,
-            )?,
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            Place::Mps => {
-                Loader::load_host(file, direct, self.offset, threads, spans, strided_copies)?
-            }
-        };
+        let loader = engine::load(
+            file,
+            direct,
+            self.offset,
+            place,
+            threads,
+            spans,
+            strided_copies,
+        )
+        .map_err(|e| SafetensorError::new_err(e.to_string()))?;
         let started = (|| -> PyResult<_> {
             let (stream, stream_raw, piece) = match place.cuda() {
                 Some(device) => {
@@ -1733,9 +1759,9 @@ impl Open {
             let mut alloc = Allocation::new(metas, sizes, piece, place);
             let feed = loader.feed();
             while !alloc.done() && alloc.before[alloc.next] < ALLOC_AHEAD {
-                let dsts = alloc.batch(py, ALLOC_AHEAD).map_err(|f| f.into_pyerr(py))?;
-                feed.provide(dsts, stream_raw)
-                    .map_err(|(e, _)| PyErr::from(e))?;
+                alloc
+                    .provide_batch(py, ALLOC_AHEAD, &feed, stream_raw)
+                    .map_err(|f| f.into_pyerr(py))?;
             }
             ATEXIT_HOOK.get_or_try_init(py, || -> PyResult<()> {
                 HOOK_PID.store(std::process::id(), Ordering::Relaxed);
@@ -1755,7 +1781,7 @@ impl Open {
                 exit: Condvar::new(),
             });
             {
-                let mut live = LIVE_LOADERS.lock().unwrap();
+                let mut live = LIVE_LOADERS.lock().unwrap_or_else(PoisonError::into_inner);
                 // a thread started now would outlive the hook into finalization
                 let live = live.as_mut().ok_or_else(|| {
                     SafetensorError::new_err("cannot prefetch once the interpreter exits")
@@ -1772,7 +1798,10 @@ impl Open {
                     })
                     // the hook may already wait on it
                     .inspect_err(|_| drop(Exited(&background)))?;
-                *background.thread.lock().unwrap() = Some(thread);
+                *background
+                    .thread
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(thread);
             }
             Ok((background, stream_raw))
         })();
@@ -2427,12 +2456,6 @@ impl Open {
     }
 }
 
-impl From<LoaderError> for PyErr {
-    fn from(value: LoaderError) -> Self {
-        SafetensorError::new_err(value.to_string())
-    }
-}
-
 /// Iterator over a [`PrefetchLoader`]: `(name, tensor)` pairs in readiness
 /// order, each tensor delivered once.
 #[pyclass]
@@ -2456,7 +2479,7 @@ impl TensorStream {
         let current = place_stream(py, self.place)?;
         match py.detach(|| self.iter.next()) {
             None => Ok(None),
-            Some(Err(e)) => Err(self.background.error(py, &e, e.to_string())),
+            Some(Err(e)) => Err(self.background.error(py, e, None)),
             Some(Ok((idx, tensor))) => {
                 let tensor = hand_out(py, tensor, current, self.alloc_stream)?;
                 Ok(Some((std::mem::take(&mut self.names[idx]), tensor)))

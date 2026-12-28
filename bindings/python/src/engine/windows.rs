@@ -43,10 +43,10 @@ pub struct Feed<D>(PhantomData<D>);
 
 impl<D> Feed<D> {
     #[allow(clippy::type_complexity)]
-    pub fn provide(
+    pub unsafe fn provide(
         &self,
         dsts: Vec<(u64, D)>,
-        _stream: u64,
+        _ready: Option<()>,
     ) -> Result<(), (LoaderError, Vec<(u64, D)>)> {
         Err((LoaderError, dsts))
     }
@@ -76,24 +76,28 @@ impl<D> Feed<D> {
     }
 }
 
-impl<D> Loader<D> {
-    pub fn load(
-        _file: Arc<File>,
-        _direct: Option<bool>,
-        _in_file_offset: usize,
-        _device: i32,
-        _threads: usize,
-        _spans: Vec<Span>,
-        _strided_copies: Vec<Option<Vec<safetensors::slice::StridedCopy>>>,
-    ) -> Result<Self, LoaderError> {
-        Err(LoaderError)
-    }
+pub(crate) fn load<D>(
+    _file: Arc<File>,
+    _direct: Option<bool>,
+    _in_file_offset: usize,
+    _place: crate::Place,
+    _threads: usize,
+    _spans: Vec<Span>,
+    _strided_copies: Vec<Option<Vec<safetensors::slice::StridedCopy>>>,
+) -> Result<Loader<D>, LoaderError> {
+    Err(LoaderError)
+}
 
+pub(crate) fn queued(_place: crate::Place, _stream: u64) -> Result<Option<()>, LoaderError> {
+    Err(LoaderError)
+}
+
+impl<D> Loader<D> {
     pub fn feed(&self) -> Feed<D> {
         Feed(PhantomData)
     }
 
-    pub fn take_tensor(&self, _idx: usize) -> Result<D, LoaderError> {
+    pub fn take(&self, _idx: usize) -> Result<D, LoaderError> {
         Err(LoaderError)
     }
 

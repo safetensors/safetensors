@@ -3,6 +3,7 @@
 //! stage it in a buffer from a [`SlabPool`].
 
 mod file;
+pub mod loader;
 pub mod memory;
 pub mod pool;
 mod read;
@@ -58,7 +59,14 @@ impl From<std::io::Error> for Error {
 
 /// Work in flight, such as asynchronous copies
 pub trait Fence: Send + Sync {
-    /// Returns once the work completed.
+    /// Reports a failure already known at submission, without waiting. A
+    /// partially submitted copy can still own both buffers after this fails.
+    fn check_submission(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Returns once the work completed. The same fence may be waited on
+    /// repeatedly or concurrently by the pool, consumers and shutdown.
     fn wait(&self) -> Result<(), Error>;
 }
 
