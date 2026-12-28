@@ -19,6 +19,7 @@
 use std::{
     num::NonZeroUsize,
     ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -347,6 +348,9 @@ pub trait Scatter: Send + Sync {
     /// are offsets in [`Staged::bytes`], destinations addresses in this space.
     /// Keeps `staged` until the copies read it, and returns a fence when they
     /// complete after the call. On an error, no copy is left in flight.
+    /// If submission failed with copies still in flight, return a fence
+    /// reporting the failure through [`Fence::check_submission`].
+    /// If unwinding, keep the slab from returning to use while a copy reads it.
     ///
     /// # Safety
     ///
@@ -478,9 +482,20 @@ impl Scatter for Host {
 /// The most reads [`Host`] makes for a chunk in place of staging it
 const MAX_READS: usize = 16;
 
-/// A chunk's copies once issued: their fence, `None` when they completed
-/// in [`Scatter::scatter`]
-type Issued = Option<Arc<dyn Fence>>;
+/// A partial submission never makes a span ready, even if the work that was
+/// submitted eventually completes. Keep its fence for shutdown.
+enum Issued {
+    Complete,
+    Pending(Arc<dyn Fence>),
+    Partial(Arc<dyn Fence>),
+}
+
+// A panic cannot confirm completion. In particular, do not unwind out of
+// Loader::drop or skip the remaining copies when a backend panics.
+fn wait_copy(fence: &dyn Fence) -> Result<(), Error> {
+    catch_unwind(AssertUnwindSafe(|| fence.wait()))
+        .unwrap_or_else(|_| Err(Error::Other("copy completion fence panicked".into())))
+}
 
 /// Where a span's bytes go, once `ready` completed
 struct Destination {
@@ -599,19 +614,21 @@ impl<S> Memory<S> {
         self.wait_provided(span + 1)?;
         for chunk in self.plan.span_chunks[span].clone() {
             let mut i = 0;
-            let fence = loop {
+            loop {
                 match self.landed[chunk].get() {
-                    Some(fence) => break fence,
-                    None if self.stopped.load(Ordering::Acquire) => return Err(Error::Stopped),
-                    None if i < 64 => {
+                    Some(Issued::Complete) => break,
+                    Some(Issued::Pending(fence)) => {
+                        wait_copy(fence.as_ref())?;
+                        break;
+                    }
+                    // The worker publishes the failure before stopping us.
+                    _ if self.stopped.load(Ordering::Acquire) => return Err(Error::Stopped),
+                    _ if i < 64 => {
                         std::thread::yield_now();
                         i += 1;
                     }
-                    None => std::thread::sleep(Duration::from_micros(200)),
+                    _ => std::thread::sleep(Duration::from_micros(200)),
                 }
-            };
-            if let Some(fence) = fence {
-                fence.wait()?;
             }
         }
         Ok(())
@@ -620,9 +637,12 @@ impl<S> Memory<S> {
     /// Whether span `span`'s copies are all issued
     pub fn landed(&self, span: usize) -> bool {
         self.provided.load(Ordering::Acquire) > span
-            && self.plan.span_chunks[span]
-                .clone()
-                .all(|c| self.landed[c].get().is_some())
+            && self.plan.span_chunks[span].clone().all(|c| {
+                matches!(
+                    self.landed[c].get(),
+                    Some(Issued::Complete | Issued::Pending(_))
+                )
+            })
     }
 
     /// How many spans the first `claimed` chunks reach
@@ -634,16 +654,20 @@ impl<S> Memory<S> {
         }
     }
 
+    /// Fences that may still need both buffers, including partial submissions.
+    pub(super) fn copy_fences(&self) -> impl Iterator<Item = &dyn Fence> {
+        self.landed.iter().filter_map(|chunk| match chunk.get()? {
+            Issued::Complete => None,
+            Issued::Pending(fence) | Issued::Partial(fence) => Some(fence.as_ref()),
+        })
+    }
+
     /// Waits for every copy issued. Call once no worker is left.
     pub fn wait_copies(&self) -> Result<(), Error> {
         // Even if one wait fails, other copies may still use the destinations.
         let mut result = Ok(());
-        for fence in self
-            .landed
-            .iter()
-            .filter_map(|l| l.get().and_then(Option::as_ref))
-        {
-            result = result.and(fence.wait());
+        for fence in self.copy_fences() {
+            result = result.and(wait_copy(fence));
         }
         result
     }
@@ -718,7 +742,19 @@ impl<S: Scatter> Sink for Memory<S> {
         // SAFETY: [`Memory::provide`] requires each address writable for its
         // span's bytes until its copies completed, which each copy is within
         let fence = unsafe { self.space.scatter(staged, &copies)? };
-        let _ = self.landed[chunk].set(fence);
+        let issued = match fence {
+            None => Issued::Complete,
+            Some(fence) => {
+                let submitted = catch_unwind(AssertUnwindSafe(|| fence.check_submission()))
+                    .unwrap_or_else(|_| Err(Error::Other("submission fence panicked".into())));
+                if let Err(error) = submitted {
+                    let _ = self.landed[chunk].set(Issued::Partial(fence));
+                    return Err(error);
+                }
+                Issued::Pending(fence)
+            }
+        };
+        let _ = self.landed[chunk].set(issued);
         Ok(())
     }
 
@@ -728,7 +764,7 @@ impl<S: Scatter> Sink for Memory<S> {
         // SAFETY: as in [`Self::drain`]
         let pulled = unsafe { self.space.pull(from, file.start, &copies)? };
         if pulled {
-            let _ = self.landed[chunk].set(None);
+            let _ = self.landed[chunk].set(Issued::Complete);
         }
         Ok(pulled)
     }
@@ -1184,7 +1220,7 @@ mod tests {
         let waited = Arc::new(Mutex::new(Vec::new()));
         for (i, slot) in memory.landed.iter().enumerate() {
             let fence = Arc::new(Failed(i, waited.clone()));
-            assert!(slot.set(Some(fence)).is_ok());
+            assert!(slot.set(super::Issued::Pending(fence)).is_ok());
         }
         assert_eq!(memory.wait_copies().unwrap_err().to_string(), "copy 0");
         assert_eq!(*waited.lock().unwrap(), [0, 1, 2]);

@@ -3,8 +3,9 @@
 
 use std::{
     collections::VecDeque,
+    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError},
 };
 
 use super::{CHUNK_SIZE, Error, Fence};
@@ -79,6 +80,23 @@ impl Slab {
     pub fn release_after(mut self, fence: Arc<dyn Fence>) {
         self.pending = Some(fence);
     }
+
+    /// Permanently removes this slab when no fence can establish that it is
+    /// safe to reuse. Keep its backing alive even if the pool's caller exits.
+    /// A transient wait failure should still use [`Self::release_after`].
+    pub fn retire(self, reason: String) {
+        let slab = ManuallyDrop::new(self);
+        let mut free = slab
+            .pool
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        free.usable -= 1;
+        if free.usable == 0 {
+            free.exhausted = Some(reason);
+            slab.pool.available.notify_all();
+        }
+    }
 }
 
 impl Deref for Slab {
@@ -113,9 +131,21 @@ impl Drop for Slab {
             offset: self.offset,
             pending: self.pending.take(),
         };
-        self.pool.free.lock().unwrap().push_back(slot);
+        self.pool
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .push_back(slot);
         self.pool.available.notify_one();
     }
+}
+
+struct Free {
+    slots: VecDeque<Slot>,
+    /// Includes slabs out on loan. Only retirement reduces this count.
+    usable: usize,
+    exhausted: Option<String>,
 }
 
 /// A shared pool of reusable staging buffers.
@@ -124,7 +154,8 @@ pub struct SlabPool {
     slab_size: usize,
     /// whether every slab is aligned to [`DIRECT_ALIGN`]
     aligned: bool,
-    free: Mutex<VecDeque<Slot>>,
+    // Wait on fences outside this lock, keeping each pending fence with its slot.
+    free: Mutex<Free>,
     available: Condvar,
 }
 
@@ -161,7 +192,11 @@ impl SlabPool {
                 && slab_size.is_multiple_of(DIRECT_ALIGN),
             backing,
             slab_size,
-            free: Mutex::new(free),
+            free: Mutex::new(Free {
+                slots: free,
+                usable: size / slab_size,
+                exhausted: None,
+            }),
             available: Condvar::new(),
         })
     }
@@ -172,14 +207,22 @@ impl SlabPool {
     }
 
     /// Leases a slab, waiting for one to be free and for what still reads it.
+    /// Returns an error if all slabs have been permanently retired.
     pub fn acquire(self: &Arc<Self>) -> Result<Slab, Error> {
-        // TODO: handle poisoning
-        let mut free = self.free.lock().unwrap();
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = loop {
-            if let Some(s) = free.pop_front() {
+            if let Some(s) = free.slots.pop_front() {
                 break s;
             }
-            free = self.available.wait(free).unwrap();
+            if let Some(reason) = &free.exhausted {
+                return Err(Error::Other(
+                    format!("all staging slabs retired: {reason}").into(),
+                ));
+            }
+            free = self
+                .available
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
         };
         drop(free);
         let mut slab = Slab {
@@ -230,5 +273,84 @@ mod tests {
         let slab = pool.acquire().unwrap();
         assert!(fence.0.load(Ordering::Relaxed));
         assert_eq!(&slab[..3], b"abc");
+    }
+
+    #[test]
+    fn a_poisoned_pool_keeps_a_failed_fence_until_it_completes() {
+        struct Ready(AtomicBool);
+
+        impl Fence for Ready {
+            fn wait(&self) -> Result<(), Error> {
+                if self.0.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(Error::Stopped)
+                }
+            }
+        }
+
+        let pool = SlabPool::host(1, 64);
+        let mut slab = pool.acquire().unwrap();
+        slab[..3].copy_from_slice(b"abc");
+        let free = &pool.free;
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = free.lock().unwrap();
+            panic!("poison the pool while its only slab is in use");
+        });
+        assert!(panic.is_err());
+        assert!(free.is_poisoned());
+
+        let ready = Arc::new(Ready(AtomicBool::new(false)));
+        slab.release_after(ready.clone());
+        // Neither the original failure nor a retry may expose writable bytes.
+        for _ in 0..2 {
+            assert!(matches!(pool.acquire(), Err(Error::Stopped)));
+        }
+        ready.0.store(true, Ordering::Relaxed);
+        let slab = pool.acquire().unwrap();
+        assert_eq!(&slab[..3], b"abc");
+    }
+
+    #[test]
+    fn retiring_the_last_slab_wakes_all_waiters() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let pool = SlabPool::host(2, 64);
+        let first = pool.acquire().unwrap();
+        let last = pool.acquire().unwrap();
+        first.retire("first failure".into());
+        let (started, starting) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let pool = pool.clone();
+                let started = started.clone();
+                let done = done.clone();
+                thread::spawn(move || {
+                    started.send(()).unwrap();
+                    done.send(pool.acquire().err().unwrap().to_string())
+                        .unwrap();
+                })
+            })
+            .collect();
+        let timeout = Duration::from_secs(5);
+        for _ in &waiters {
+            starting.recv_timeout(timeout).unwrap();
+        }
+        // The last usable slab is still on loan.
+        assert!(results.try_recv().is_err());
+        last.retire("last failure".into());
+        for _ in &waiters {
+            assert!(
+                results
+                    .recv_timeout(timeout)
+                    .unwrap()
+                    .contains("last failure")
+            );
+        }
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert!(pool.acquire().is_err());
     }
 }

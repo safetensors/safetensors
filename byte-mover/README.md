@@ -19,7 +19,21 @@ The caller splits the work into file ranges and supplies a `Source` and a
 `Sink`. Workers claim ranges from the `Plan`. A sink can read directly into
 its destination or use a staging buffer from a shared `SlabPool`.
 When a copy runs asynchronously, the pool waits for its `Fence` before
-reusing the buffer.
+reusing the buffer. If completion can never be established, `Slab::retire`
+keeps that buffer out of circulation. A pool with no usable slabs left
+returns an error to all waiters.
+
+For prefetching, `transfer::loader::Loader` starts workers for a `LoadPlan`.
+Its `Feed` accepts batches of destination addresses and owners in plan order.
+Workers wait for each batch's optional readiness fence before writing.
+`take` and iteration return each owner once, after its copies complete.
+For synchronous transfers the last worker releases the loader's reference
+to the staging pool, even when some destinations have yet to be taken.
+Closing stops the workers, waits for copies in flight and returns the owners
+still held. A worker can request a stop with `halt` or defer `close` to the
+last worker. Neither call joins the worker itself. If completion cannot be
+confirmed, the loader keeps the staging pool and outstanding owners alive
+indefinitely.
 
 `FileSource` reads from a file. On Linux, `transfer::write_file` saves a
 complete file and replaces an existing destination only on success. Its
