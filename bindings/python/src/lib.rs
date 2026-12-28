@@ -3631,11 +3631,30 @@ fn get_pydtype(
         (Dtype::C64, _) => "complex64",
         // MLX has no float narrower than 16 bits
         (_, Mlx) => return Err(unknown()),
-        (Dtype::F8_E4M3, _) => "float8_e4m3fn",
-        (Dtype::F8_E4M3FNUZ, _) => "float8_e4m3fnuz",
-        (Dtype::F8_E5M2, _) => "float8_e5m2",
-        (Dtype::F8_E5M2FNUZ, _) => "float8_e5m2fnuz",
-        (Dtype::F8_E8M0, _) => "float8_e8m0fnu",
+        (
+            Dtype::F8_E4M3
+            | Dtype::F8_E4M3FNUZ
+            | Dtype::F8_E5M2
+            | Dtype::F8_E5M2FNUZ
+            | Dtype::F8_E8M0,
+            _,
+        ) => {
+            let name = match dtype {
+                Dtype::F8_E4M3 => "float8_e4m3fn",
+                Dtype::F8_E4M3FNUZ => "float8_e4m3fnuz",
+                Dtype::F8_E5M2 => "float8_e5m2",
+                Dtype::F8_E5M2FNUZ => "float8_e5m2fnuz",
+                Dtype::F8_E8M0 => "float8_e8m0fnu",
+                _ => unreachable!(),
+            };
+            if matches!(framework, Pytorch | Paddle) {
+                name
+            } else {
+                // numpy resolves registered FP8 dtypes by name
+                let dtype = module.getattr(intern!(py, "dtype"))?;
+                return Ok(dtype.call1((name,))?.unbind());
+            }
+        }
         (Dtype::F4, _) => "float4_e2m1fn_x2",
         _ => return Err(unknown()),
     };
