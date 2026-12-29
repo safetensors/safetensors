@@ -216,6 +216,49 @@ class PreadBackendTests(unittest.TestCase):
         self.assertEqual(tuple(sub.shape), tuple(expected.shape))
         self.assertTrue(torch.equal(sub, expected))
 
+    def test_get_slice_reads_far_apart_ranges(self):
+        # larger than the 4 MiB read at once when a slice leaves bytes out, some with rows
+        # longer than the 64 KiB gap that ends such a read
+        tensors = {
+            "wide": torch.arange(3 * 2**20, dtype=torch.int32).reshape(48, 2**16),
+            "tall": torch.arange(3 * 2**20, dtype=torch.int32).reshape(2**16, 48),
+            "3d": torch.arange(3 * 2**20, dtype=torch.int32).reshape(64, 3, 2**14),
+        }
+        indices = [
+            np.s_[:],
+            np.s_[3],
+            np.s_[2:9],
+            np.s_[5:5],
+            np.s_[-2:],
+            np.s_[::5],
+            np.s_[:, 2],
+            np.s_[:, 1:3],
+            np.s_[:, 1:-1],
+            np.s_[1:-1:3, 2:],
+            np.s_[:, ::3],
+            np.s_[..., 5:40],
+            np.s_[..., -1],
+        ]
+        path = os.path.join(self.tempdir.name, "large.safetensors")
+        save_file(tensors, path)
+        with safe_open(path, framework="pt", backend="pread") as f:
+            for name, tensor in tensors.items():
+                for index in indices:
+                    with self.subTest(name=name, index=index):
+                        sub = f.get_slice(name)[index]
+                        self.assertEqual(sub.shape, tensor[index].shape)
+                        self.assertTrue(torch.equal(sub, tensor[index]))
+
+    def test_get_slice_errors(self):
+        with safe_open(self.path, framework="pt", backend="pread") as f:
+            slice_obj = f.get_slice("fp32_2d")
+            for index in (3, np.s_[:, :5], np.s_[:, :, 0]):
+                with self.subTest(index=index):
+                    with self.assertRaisesRegex(
+                        SafetensorError, "Error during slicing"
+                    ):
+                        slice_obj[index]
+
     def test_load_model(self):
         class Tiny(torch.nn.Module):
             def __init__(self):

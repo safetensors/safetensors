@@ -18,7 +18,7 @@ use pyo3::types::IntoPyDict;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyEllipsis, PyList, PySlice, PyTuple};
 use pyo3::{PyErr, intern};
 use safetensors::View;
-use safetensors::slice::{InvalidSlice, TensorIndexer, slice_layout};
+use safetensors::slice::{InvalidSlice, TensorIndexer, slice_byte_ranges, slice_layout};
 use safetensors::tensor::{Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -2838,6 +2838,44 @@ impl PySafeSlice {
         })
     }
 
+    /// Reads only the parts of the file that hold the slice.
+    fn slice_file_to_tensor(
+        &self,
+        slices: &PyBound<'_, PyAny>,
+        file: &File,
+    ) -> PyResult<Py<PyAny>> {
+        let indexers = parse_indexers(slices, &self.info.shape)?;
+        let (ranges, newshape) = slice_byte_ranges(self.info.dtype, &self.info.shape, &indexers)
+            .map_err(|e| {
+                SafetensorError::new_err(format!(
+                    "Error during slicing {} with shape {:?}: {e}",
+                    Disp(indexers),
+                    self.info.shape,
+                ))
+            })?;
+        let length = ranges.iter().map(|(start, stop)| stop - start).sum();
+        let base = self.offset + self.info.data_offsets.0;
+
+        Python::attach(|py| {
+            let array: Py<PyAny> = PyByteArray::new_with(py, length, |bytes: &mut [u8]| {
+                read_ranges(file, bytes, base, &ranges).map_err(|e| {
+                    SafetensorError::new_err(format!(
+                        "Could not read tensor bytes for slicing: {e}"
+                    ))
+                })
+            })?
+            .into_any()
+            .into();
+            create_tensor(
+                &self.framework,
+                self.info.dtype,
+                &newshape,
+                array,
+                &self.device,
+            )
+        })
+    }
+
     /// MPS slice path: alloc a Shared `MTLBuffer` sized for the post-slice
     /// tensor, fill each source segment directly into it via pread/memcpy,
     /// then hand off via DLPack. Skips the bytearray + CPU tensor +
@@ -2846,15 +2884,14 @@ impl PySafeSlice {
     fn slice_mps(&self, slices: &PyBound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let indexers = parse_indexers(slices, &self.info.shape)?;
 
-        let (ranges, newshape) =
-            safetensors::slice::slice_byte_ranges(self.info.dtype, &self.info.shape, &indexers)
-                .map_err(|e| {
-                    SafetensorError::new_err(format!(
-                        "Error during slicing {} with shape {:?}: {e}",
-                        Disp(indexers.clone()),
-                        self.info.shape,
-                    ))
-                })?;
+        let (ranges, newshape) = slice_byte_ranges(self.info.dtype, &self.info.shape, &indexers)
+            .map_err(|e| {
+                SafetensorError::new_err(format!(
+                    "Error during slicing {} with shape {:?}: {e}",
+                    Disp(indexers.clone()),
+                    self.info.shape,
+                ))
+            })?;
 
         let total: usize = ranges.iter().map(|(a, b)| b - a).sum();
         let mut buf = crate::metal::MTLBuffer::alloc_shared(total)
@@ -2980,19 +3017,7 @@ impl PySafeSlice {
                     ..self.info.data_offsets.1 + self.offset];
                 self.slice_bytes_to_tensor(slices, data)
             }
-            Storage::Pread(file) => {
-                let (begin, end) = self.info.data_offsets;
-                let nbytes = end - begin;
-                let mut data = vec![0u8; nbytes];
-                if nbytes > 0 {
-                    read_exact_at(file, &mut data, (self.offset + begin) as u64).map_err(|e| {
-                        SafetensorError::new_err(format!(
-                            "Could not read tensor bytes for slicing: {e}"
-                        ))
-                    })?;
-                }
-                self.slice_bytes_to_tensor(slices, &data)
-            }
+            Storage::Pread(file) => self.slice_file_to_tensor(slices, file),
             Storage::Torch(storage) => Python::attach(|py| -> PyResult<Py<PyAny>> {
                 let torch = get_module(py, &TORCH_MODULE)?;
                 let dtype: Py<PyAny> = get_pydtype(torch, self.info.dtype, &Framework::Pytorch)?;
@@ -3220,6 +3245,49 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
         }
         Ok(())
     }
+}
+
+/// Ranges at most this far apart are read together, with the bytes between them.
+const MAX_READ_GAP: usize = 64 << 10;
+/// The most bytes read at once when some of them are not wanted.
+const MAX_GAPPED_READ: usize = 4 << 20;
+
+/// Fills `dst` with the bytes of `file` at `ranges`, one after the other. The ranges are
+/// relative to `base`, disjoint and in increasing order, and add up to `dst.len()`.
+fn read_ranges(
+    file: &File,
+    mut dst: &mut [u8],
+    base: usize,
+    mut ranges: &[(usize, usize)],
+) -> std::io::Result<()> {
+    let mut scratch = Vec::new();
+    while let Some(&(start, _)) = ranges.first() {
+        let more = ranges
+            .windows(2)
+            .take_while(|w| w[1].0 - w[0].1 <= MAX_READ_GAP && w[1].1 - start <= MAX_GAPPED_READ)
+            .count();
+        let (group, rest) = ranges.split_at(1 + more);
+        let len = group[more].1 - start;
+        let wanted = group.iter().map(|(start, stop)| stop - start).sum();
+        let (mut out, after) = std::mem::take(&mut dst).split_at_mut(wanted);
+        let at = (base + start) as u64;
+        if wanted == len {
+            read_exact_at(file, out, at)?;
+        } else {
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            read_exact_at(file, &mut scratch[..len], at)?;
+            for &(from, to) in group {
+                let (head, tail) = out.split_at_mut(to - from);
+                head.copy_from_slice(&scratch[from - start..to - start]);
+                out = tail;
+            }
+        }
+        dst = after;
+        ranges = rest;
+    }
+    Ok(())
 }
 
 /// Storage shape for torch tensors. F4 packs two elements per byte, so the
