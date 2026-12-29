@@ -34,17 +34,21 @@ with safe_open("model.safetensors", framework="pt", device=0) as f:
         tensors[k] = f.get_tensor(k)
 ```
 
-Loading only part of the tensors (interesting when running on multiple GPU)
+To load a shard of an embedding matrix, slice its vocabulary rows before
+materializing the tensor. For example, load the first half on GPU 0:
 
 ```python
 from safetensors import safe_open
 
-tensors = {}
 with safe_open("model.safetensors", framework="pt", device=0) as f:
-    tensor_slice = f.get_slice("embedding")
-    vocab_size, hidden_dim = tensor_slice.get_shape()
-    tensor = tensor_slice[:, :hidden_dim]
+    embedding = f.get_slice("embedding")
+    vocab_size, _ = embedding.get_shape()
+    split = vocab_size // 2
+    first_shard = embedding[:split, :]
 ```
+
+For the remaining rows, open the same file on the second device and use
+`embedding[split:, :]`. This includes the last row when the vocabulary size is odd.
 
 ### Save tensors
 
