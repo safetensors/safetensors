@@ -242,16 +242,18 @@ where
 
     let mut tensors: Vec<V> = Vec::with_capacity(data.len());
     let mut hmetadata = Vec::with_capacity(data.len());
-    let mut offset = 0;
+    let mut offset: usize = 0;
 
     for (name, tensor) in data {
-        let n = tensor.data_len();
+        let end = offset
+            .checked_add(tensor.data_len())
+            .ok_or(SafeTensorError::ValidationOverflow)?;
         let tensor_info = TensorInfo {
             dtype: tensor.dtype(),
             shape: tensor.shape().to_vec(),
-            data_offsets: (offset, offset + n),
+            data_offsets: (offset, end),
         };
-        offset += n;
+        offset = end;
         hmetadata.push((name.to_string(), tensor_info));
         tensors.push(tensor);
     }
@@ -689,7 +691,8 @@ impl Serialize for Metadata {
             names[index] = name;
         }
 
-        let length = self.metadata.as_ref().map_or(0, HashMap::len);
+        // the entries: the tensors, and one for the metadata, whatever it holds
+        let length = usize::from(self.metadata.is_some());
         let mut map = serializer.serialize_map(Some(self.tensors.len() + length))?;
 
         if let Some(metadata) = &self.metadata {
@@ -1803,6 +1806,58 @@ mod tests {
         assert_eq!(out, serialize(&tensors, Some(backward)).unwrap());
         let header = br#"{"__metadata__":{"a":"a","b":"b","c":"c","d":"d","e":"e"}}"#;
         assert_eq!(&out[8..8 + header.len()], header);
+    }
+
+    #[test]
+    fn test_serialization_empty_metadata_without_tensors() {
+        // `serde_json` closes a map it was told is empty right away, so the length it is
+        // given has to count the `__metadata__` entry
+        let tensors: HashMap<String, TensorView> = HashMap::new();
+        for data_info in [
+            HashMap::new(),
+            HashMap::from([("a".to_string(), "b".to_string())]),
+        ] {
+            let out = serialize(&tensors, Some(data_info.clone())).unwrap();
+            let (n, metadata) = SafeTensors::read_metadata(&out).unwrap();
+            assert_eq!(out.len(), N_LEN + n);
+            assert_eq!(metadata.metadata(), &Some(data_info.clone()));
+            SafeTensors::deserialize(&out).unwrap();
+
+            let layout = file_layout(
+                tensors.iter().map(|(k, v)| (k.as_str(), v)),
+                Some(data_info),
+            )
+            .unwrap();
+            assert_eq!(layout.header, out);
+        }
+        let out = serialize(&tensors, Some(HashMap::new())).unwrap();
+        assert_eq!(&out[N_LEN..N_LEN + 19], br#"{"__metadata__":{}}"#);
+    }
+
+    #[test]
+    fn test_layout_sum_of_sizes_overflows() {
+        struct Huge;
+
+        impl View for &Huge {
+            fn dtype(&self) -> Dtype {
+                Dtype::U8
+            }
+            fn shape(&self) -> &[usize] {
+                &[]
+            }
+            fn data(&self) -> Cow<'_, [u8]> {
+                panic!("layout must not read tensor data")
+            }
+            fn data_len(&self) -> usize {
+                usize::MAX / 2 + 1
+            }
+        }
+
+        let tensors = [("a", &Huge), ("b", &Huge)];
+        assert!(matches!(
+            file_layout(tensors, None),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
     }
 
     struct NoDataView(TensorView<'static>);
