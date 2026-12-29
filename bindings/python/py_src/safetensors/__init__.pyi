@@ -3,7 +3,7 @@
 # re-applied after each regeneration:
 #   - module-level imports (`os`, `typing`)
 #   - `__version__: str`
-#   - type annotations on `TensorSpec` / `serialize` / `serialize_file`
+#   - type annotations on `TensorSpec` / `serialize` / `serialize_file` / `file_layout`
 #   - the `prefetch` method on `safe_open` and the `PrefetchLoader` class
 #   - the `PrefetchPlan` alias and the `FileLayout` / `TensorMeta` / `PySafeSlice` classes
 #
@@ -87,6 +87,40 @@ def serialize_file(
     Returns:
         (`FileLayout`):
             Where the file holds each tensor
+    """
+    pass
+
+@staticmethod
+def file_layout(
+    tensors: Dict[str, Tuple[str, Sequence[int]]],
+    metadata: Optional[Dict[str, str]] = None,
+) -> FileLayout:
+    """
+    Computes the layout of the file `serialize_file` writes, from the tensors'
+    dtypes and shapes alone: no tensor data is needed or read.
+
+    The file is `header` followed by the data section, in which each tensor's bytes
+    are at its `data_offsets`. This lets a caller write the file itself, for
+    instance with its own I/O: if it writes each tensor's bytes, little-endian and
+    C-contiguous, at `data_offset + start`, the file is the one `serialize_file` writes.
+
+    Args:
+        tensors (`Dict[str, Tuple[str, Sequence[int]]]`):
+            Mapping of tensor name to its `(dtype, shape)`, as passed to
+            `TensorSpec`: the dtype is its constructor name (`"float32"`, not the
+            header's `"F32"`) and the shape is the constructor's, so the last
+            dimension of a `float4_e2m1fn_x2` tensor, which holds two values per
+            element, is doubled in the header. e.g.:
+                {"tensor_name": ("float32", [2, 3])}
+        metadata (`Dict[str, str]`, *optional*):
+            The optional purely text annotations
+
+    Returns:
+        (`FileLayout`):
+            The header, the offset where the data section starts, and where the
+            file holds each tensor. The `dtype` and `shape` of a `TensorMeta` are
+            the header's (`"F32"`, the doubled F4 shape): they are not input to
+            `file_layout`.
     """
     pass
 
@@ -174,10 +208,12 @@ class TensorSpec:
         pass
 
 class FileLayout:
-    """Where a file written by `serialize_file` holds its tensors."""
+    """Where a file written by `serialize_file`, or described to `file_layout`, holds its tensors."""
 
+    header: bytes
+    """The bytes before the tensor data: the 8-byte length of the JSON header, then the header"""
     data_offset: int
-    """Where the data section starts in the file"""
+    """Where the data section starts in the file: the length of `header`"""
     tensors: Dict[str, "TensorMeta"]
     """Each tensor's header entry by name, in file order"""
 
@@ -340,6 +376,19 @@ class safe_open:
     def __exit__(self, _exc_type, _exc_value, _traceback):
         """
         Exits the context manager
+        """
+        pass
+
+    def data_offset(self) -> int:
+        """
+        Returns where the data section starts in the file: the length of the
+        8-byte header length and the header. A tensor's bytes are in
+        `[data_offset + start, data_offset + end)` of the file, for the
+        `(start, end)` `data_offsets` that `get_tensor_meta` returns.
+
+        Returns:
+            (`int`):
+                The offset of the data section
         """
         pass
 
