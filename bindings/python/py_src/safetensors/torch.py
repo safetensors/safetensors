@@ -489,7 +489,8 @@ def _view2torch(safeview) -> Dict[str, torch.Tensor]:
         else:
             arr = torch.frombuffer(v["data"], dtype=dtype).reshape(shape)
         if sys.byteorder == "big" and arr.element_size() > 1:
-            arr = torch.from_numpy(arr.numpy().byteswap(inplace=False))
+            # deserialize gives each tensor its own writable bytearray.
+            arr.untyped_storage().byteswap(dtype)
         result[k] = arr
 
     return result
