@@ -7,6 +7,7 @@ pub mod loader;
 pub mod memory;
 pub mod pool;
 mod read;
+pub mod reader;
 
 pub use file::FileSource;
 #[cfg(target_os = "linux")]

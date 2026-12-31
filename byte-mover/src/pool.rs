@@ -29,6 +29,7 @@ pub(crate) struct Shared {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) queue: VecDeque<Read>,
+    jobs: VecDeque<Box<dyn FnOnce() + Send>>,
     pub(crate) done: VecDeque<Done>,
     /// the threads end once the queue is empty
     pub(crate) closed: bool,
@@ -107,6 +108,20 @@ impl Pool {
         self.shared.queued.notify_one();
     }
 
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = std::thread::ThreadId> {
+        self.threads.iter().map(|t| t.thread().id())
+    }
+
+    pub(crate) fn submit_job(&self, job: impl FnOnce() + Send + 'static) {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .push_back(Box::new(job));
+        self.shared.queued.notify_one();
+    }
+
     pub(crate) fn try_done(&self) -> Option<Done> {
         self.shared.state.lock().unwrap().done.pop_front()
     }
@@ -154,6 +169,12 @@ impl Shared {
     fn pread(&self) {
         let mut state = self.state.lock().unwrap();
         loop {
+            if let Some(job) = state.jobs.pop_front() {
+                drop(state);
+                job();
+                state = self.state.lock().unwrap();
+                continue;
+            }
             let Some(read) = state.queue.pop_front() else {
                 if state.closed {
                     return;
@@ -179,8 +200,11 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.state.lock().unwrap().closed = true;
         self.shared.queued.notify_all();
+        let current = std::thread::current().id();
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            if thread.thread().id() != current {
+                let _ = thread.join();
+            }
         }
     }
 }

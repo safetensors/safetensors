@@ -1,6 +1,7 @@
 # Generated content — partially. The structure and docstrings are produced by
 # `python stub.py`. The following are hand-edited additions that must be
 # re-applied after each regeneration:
+#   - Unix Reader and ReadRequest classes
 #   - module-level imports (`os`, `typing`)
 #   - `__version__: str`
 #   - type annotations on `TensorSpec` / `serialize` / `serialize_file`
@@ -13,6 +14,7 @@
 # That generator emits typed stubs directly from Rust
 # signatures — no hand-editing, no drift.
 import os
+import sys
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 PrefetchPlan = Dict[str, Optional[Any]]
@@ -237,6 +239,69 @@ class PrefetchLoader:
         pass
     def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
         pass
+
+if os.name == "posix" and sys.byteorder == "little":
+    class ReadRequest:
+        """One batch of reads. Its result remains available after Reader.close()."""
+
+        def wait(self) -> None:
+            """Wait for all reads and copies. Raise SafetensorError on failure.
+
+            If wait() fails, discard all outputs in this request. The first
+            error does not tell you which other copies completed.
+            """
+            ...
+        def done(self) -> bool:
+            """Whether wait() can now return or raise without waiting."""
+            ...
+
+    class Reader:
+        """Experimental background reads into reusable PyTorch slots on little-endian Unix.
+
+        Keep each file unchanged until close. Each tensor name must be unique.
+        After fork, open a new Reader in each child process.
+        Reader rejects nonempty reads while PyTorch's
+        `allow_mutation_on_saved_tensors()` is active in the process.
+
+        The reader starts `threads` host workers and adds the same number on
+        first CUDA use. Set `direct=True` to request uncached I/O.
+        """
+
+        def __init__(
+            self,
+            filenames: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+            *,
+            threads: int = 8,
+            direct: bool = False,
+        ) -> None: ...
+        def read(self, name: str, index: Any, out: Any) -> ReadRequest:
+            """Read contiguous bytes into a matching CPU, CUDA, or shared MPS tensor.
+
+            None selects the entire tensor. Integers, ellipses and positive
+            slices must select contiguous bytes. Use a plain contiguous tensor
+            with the matching shape and dtype, writable storage, no reverse
+            or forward gradients and no conjugation or negation. Keep all
+            aliases idle and do not resize the storage until wait() succeeds.
+            CUDA waits for work on the current stream. Synchronize other
+            streams and previous MPS use before submission. If wait() fails,
+            discard the output.
+            """
+            ...
+        def read_many(self, reads: Sequence[Tuple[str, Any, Any]]) -> ReadRequest:
+            """Submit (name, index, out) triples as one request.
+
+            Each output must meet the requirements of read(). Keep output ranges
+            disjoint within the batch and across active requests. Reader checks
+            addresses and cannot detect separate mappings of the same file bytes.
+            Dropping the request leaves the reads running. Call wait() even if
+            done() is true. If wait() fails, discard every output in the batch.
+            """
+            ...
+        def close(self) -> None:
+            """Drain accepted work and release worker threads and files."""
+            ...
+        def __enter__(self) -> "Reader": ...
+        def __exit__(self, _exc_type, _exc_value, _traceback) -> None: ...
 
 class safe_open:
     """

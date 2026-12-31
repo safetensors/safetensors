@@ -18,7 +18,7 @@ pub use byte_mover::transfer::read;
 pub use save::{Location, save};
 #[cfg(unix)]
 pub(crate) use {
-    cuda_memory::available,
+    cuda_memory::{available, reader_device},
     loader::{Feed, Loader, LoaderError, TensorIter, load, queued},
     memory::Span,
 };

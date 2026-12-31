@@ -16,6 +16,7 @@ serde_json = "1.0"
 
 [dependencies.safetensors]
 path = "../../safetensors"
+features = ["file"]
 
 [target.'cfg(unix)'.dependencies]
 byte-mover = { path = "../../byte-mover", default-features = false }
