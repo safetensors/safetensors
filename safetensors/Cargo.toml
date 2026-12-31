@@ -46,7 +46,7 @@ default = ["std"]
 std = ["serde/default", "serde_json/default", "dep:tempfile"]
 # Read and validate the header without loading the tensor data.
 file = ["std"]
-# Read tensor data into caller-owned buffers on Unix.
+# Read into caller-owned buffers on Unix and save whole files on Linux.
 byte-mover = ["file", "dep:byte-mover"]
 # Kept for backward compatibility - no-op since alloc is always available
 alloc = []

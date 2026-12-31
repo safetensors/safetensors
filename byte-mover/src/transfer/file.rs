@@ -9,6 +9,7 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{
+    io::{self, IoSlice, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -241,12 +242,95 @@ pub fn write_file(
     direct: Option<bool>,
 ) -> Result<(), Error> {
     let chunk = CHUNK_SIZE.get() as u64;
-    let direct = direct.unwrap_or(size > chunk);
     let chunks = || -> Box<[Range<u64>]> {
         (0..size.div_ceil(chunk))
             .map(|c| c * chunk..((c + 1) * chunk).min(size))
             .collect()
     };
+    let write = |to: &FileSink| {
+        struct RetryableProbe<'a>(&'a FileSink);
+        impl Sink for RetryableProbe<'_> {
+            fn drain(&self, staged: Staged) -> Result<(), Error> {
+                self.0.write(staged).map_err(output_error)
+            }
+        }
+        let mut chunks = chunks().into_vec();
+        if let Some(last) = chunks.pop() {
+            transfer(
+                Plan::new(Box::new([last])),
+                from,
+                &RetryableProbe(to),
+                pool,
+                1,
+            )?;
+        }
+        if !chunks.is_empty() {
+            transfer(Plan::new(chunks.into()), from, to, pool, threads)?;
+        }
+        Ok(())
+    };
+    let front_to_back = |file: Arc<File>| {
+        let to = FileSink {
+            file,
+            direct: None,
+            size,
+        };
+        transfer(Plan::new(chunks()), from, &to, pool, 1)
+    };
+    replace(path, size, direct_write(size, direct), write, front_to_back)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn direct_write(size: u64, direct: Option<bool>) -> bool {
+    direct.unwrap_or(size > CHUNK_SIZE.get() as u64)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn write_buffered<'a>(
+    path: &Path,
+    size: u64,
+    buffers: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Result<(), Error> {
+    let write = |to: &FileSink| {
+        let mut slices: Vec<_> = buffers.clone().map(IoSlice::new).collect();
+        write_all_vectored(&*to.file, &mut slices)
+    };
+    let front_to_back = |file: Arc<File>| {
+        for bytes in buffers.clone() {
+            (&*file).write_all(bytes)?;
+        }
+        Ok(())
+    };
+    replace(path, size, false, write, front_to_back)
+}
+
+#[cfg(target_os = "linux")]
+fn write_all_vectored(mut file: impl Write, mut slices: &mut [IoSlice<'_>]) -> Result<(), Error> {
+    let mut first = true;
+    while !slices.is_empty() {
+        let count = slices.len().min(libc::UIO_MAXIOV as usize);
+        match file.write_vectored(&slices[..count]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+            Ok(n) => {
+                first = false;
+                IoSlice::advance_slices(&mut slices, n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if first => return Err(output_error(e)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn replace(
+    path: &Path,
+    size: u64,
+    direct: bool,
+    write: impl FnOnce(&FileSink) -> Result<(), Error>,
+    front_to_back: impl FnOnce(Arc<File>) -> Result<(), Error>,
+) -> Result<(), Error> {
     let temp = || -> std::io::Result<(TempFile, Arc<File>)> {
         let (temp, file) = TempFile::beside(path)?;
         // The file keeps the permissions of the one it replaces, where the
@@ -259,18 +343,7 @@ pub fn write_file(
     let replaced = (|| {
         let (temp, file) = temp().map_err(output_error)?;
         let to = FileSink::create(file.clone(), size, direct).map_err(output_error)?;
-        // Probe with the last chunk alone. Once parallel writes have begun,
-        // retrying a refused write could hide a failure in another worker.
-        struct Probe<'a>(&'a FileSink);
-        impl Sink for Probe<'_> {
-            fn drain(&self, staged: Staged) -> Result<(), Error> {
-                self.0.write(staged).map_err(output_error)
-            }
-        }
-        let mut chunks = chunks().into_vec();
-        let last = chunks.pop().into_iter().collect();
-        transfer(Plan::new(last), from, &Probe(&to), pool, 1)?;
-        transfer(Plan::new(chunks.into()), from, &to, pool, threads)?;
+        write(&to)?;
         // drops the padding of a direct write
         file.set_len(size).map_err(output_error)?;
         temp.persist(path).map_err(output_error)?;
@@ -281,14 +354,6 @@ pub fn write_file(
         // truncation or write at an offset; some have no rename either, and
         // then only take a new file.
         Err(Error::Other(e)) if e.is::<RetrySequential>() => {
-            let front_to_back = |file: Arc<File>| {
-                let to = FileSink {
-                    file,
-                    direct: None,
-                    size,
-                };
-                transfer(Plan::new(chunks()), from, &to, pool, 1)
-            };
             if path.exists() {
                 let (temp, file) = temp()?;
                 front_to_back(file)?;
@@ -532,6 +597,69 @@ mod tests {
     use super::{DIRECT_ALIGN, FileSource};
     use crate::transfer::pool::SLAB_SIZE;
     use std::{fs::File, ops::Range, sync::Arc};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn buffered_writes_retry_a_refusal_only_before_any_progress() {
+        use super::{Error, IoSlice, RetrySequential, Write, io, write_all_vectored};
+
+        struct RefuseAfter(usize);
+        impl Write for RefuseAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let save = |limit| {
+            let mut slices = vec![IoSlice::new(b"ab"); libc::UIO_MAXIOV as usize + 1];
+            write_all_vectored(RefuseAfter(limit), &mut slices)
+        };
+        assert!(matches!(save(0), Err(Error::Other(e)) if e.is::<RetrySequential>()));
+        assert!(matches!(save(1), Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EPERM)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vectored_writes_resume_after_short_writes_and_interrupts() {
+        use super::{Error, IoSlice, Write, io, write_all_vectored};
+
+        #[derive(Default)]
+        struct Short {
+            bytes: Vec<u8>,
+            interrupted: bool,
+        }
+
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.bytes.is_empty() && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.write(&bytes[..bytes.len().min(2)])
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let slices = [IoSlice::new(b"abc"), IoSlice::new(b"defg")];
+        let mut output = Short::default();
+        write_all_vectored(&mut output, &mut slices.clone()).unwrap();
+        assert_eq!(output.bytes, b"abcdefg");
+
+        let result = write_all_vectored(&mut [0; 4][..], &mut slices.clone());
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+    }
 
     struct Rng(u64);
     impl Rng {

@@ -8,11 +8,15 @@ pub mod memory;
 pub mod pool;
 mod read;
 pub mod reader;
+#[cfg(target_os = "linux")]
+mod write;
 
 pub use file::FileSource;
 #[cfg(target_os = "linux")]
 pub use file::write_file;
 pub use read::read;
+#[cfg(target_os = "linux")]
+pub use write::{DeviceCopy, Region, write, write_with_devices};
 
 use std::{
     fmt::Display,

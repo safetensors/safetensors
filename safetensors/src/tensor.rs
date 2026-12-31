@@ -125,7 +125,7 @@ impl std::error::Error for SafeTensorError {
     }
 }
 
-struct PreparedData {
+pub(crate) struct PreparedData {
     n: u64,
     header_bytes: Vec<u8>,
     offset: usize,
@@ -224,7 +224,7 @@ pub trait View {
     fn data_len(&self) -> usize;
 }
 
-fn prepare<S, V, I>(
+pub(crate) fn prepare<S, V, I>(
     data: I,
     data_info: Option<HashMap<String, String>>,
 ) -> Result<(PreparedData, Vec<V>), SafeTensorError>
@@ -242,21 +242,27 @@ where
 
     let mut tensors: Vec<V> = Vec::with_capacity(data.len());
     let mut hmetadata = Vec::with_capacity(data.len());
-    let mut offset = 0;
+    let mut offset = 0usize;
 
     for (name, tensor) in data {
-        let n = tensor.data_len();
+        let end = offset
+            .checked_add(tensor.data_len())
+            .ok_or(SafeTensorError::ValidationOverflow)?;
         let tensor_info = TensorInfo {
             dtype: tensor.dtype(),
             shape: tensor.shape().to_vec(),
-            data_offsets: (offset, offset + n),
+            data_offsets: (offset, end),
         };
-        offset += n;
+        offset = end;
         hmetadata.push((name.to_string(), tensor_info));
         tensors.push(tensor);
     }
 
     let metadata: Metadata = Metadata::new(data_info, hmetadata)?;
+    let duplicate_names = metadata.index_map.len() != metadata.tensors.len();
+    if duplicate_names {
+        return Err(SafeTensorError::TensorInvalidInfo);
+    }
     let mut metadata_buf = serde_json::to_string(&metadata)?.into_bytes();
 
     // Force alignment to 8 bytes.
@@ -339,7 +345,7 @@ where
 }
 
 impl PreparedData {
-    fn layout(self) -> FileLayout {
+    pub(crate) fn layout(self) -> FileLayout {
         let mut header = Vec::with_capacity(N_LEN + self.header_bytes.len());
         header.extend(self.n.to_le_bytes());
         header.extend(self.header_bytes);

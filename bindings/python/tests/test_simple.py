@@ -155,6 +155,8 @@ class TestCase(unittest.TestCase):
         tensors = {
             "b": np.arange(6, dtype=np.float32).reshape(2, 3),
             "a": np.arange(4, dtype=np.int64),
+            "empty": np.zeros((0, 2), dtype=np.float32),
+            "scalar": np.array(5, dtype=np.int32),
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "layout.safetensors")
@@ -168,6 +170,7 @@ class TestCase(unittest.TestCase):
                         (read.dtype, read.shape, read.data_offsets),
                     )
             raw = Path(path).read_bytes()
+            self.assertEqual(raw, save(tensors, metadata={"framework": "np"}))
             for name, meta in layout.tensors.items():
                 start, end = meta.data_offsets
                 little_endian = tensors[name].astype(
@@ -216,6 +219,25 @@ class TestCase(unittest.TestCase):
                 self.assertEqual(loaded.keys(), tensors.keys())
                 for name, tensor in tensors.items():
                     np.testing.assert_array_equal(loaded[name], tensor)
+
+    @unittest.skipUnless(sys.platform == "linux", "device saves require Linux")
+    def test_save_file_rejects_invalid_cuda_inputs_before_replacement(self):
+        from safetensors import serialize_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights"
+            path.write_bytes(b"old")
+            for device, ptr, error in [(-1, 0, "device"), (0, 0, "address")]:
+                spec = TensorSpec.cuda(
+                    dtype="uint8",
+                    shape=[1],
+                    owner=object(),
+                    data_ptr=ptr,
+                    device=device,
+                )
+                with self.assertRaisesRegex(SafetensorError, f"invalid CUDA {error}"):
+                    serialize_file({"bad": spec}, path)
+                self.assertEqual(path.read_bytes(), b"old")
 
     def test_load_file_reads_every_shape(self):
         # a scalar, an empty tensor, a bool one and one of several 16 MiB chunks:

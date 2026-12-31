@@ -3,11 +3,15 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #[cfg(all(unix, feature = "byte-mover"))]
 mod load;
+#[cfg(all(target_os = "linux", feature = "byte-mover"))]
+mod save;
 pub mod slice;
 pub mod tensor;
 
 #[cfg(all(unix, feature = "byte-mover"))]
 pub use load::{LoadRequest, SafeTensorFile};
+#[cfg(all(target_os = "linux", feature = "byte-mover"))]
+pub use save::save_file;
 /// serialize_to_file only valid in std
 #[cfg(feature = "std")]
 pub use tensor::serialize_to_file;
