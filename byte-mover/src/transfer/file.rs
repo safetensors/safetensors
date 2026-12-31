@@ -170,9 +170,8 @@ struct TempFile {
 
 #[cfg(target_os = "linux")]
 impl TempFile {
-    /// `.tmp` and 6 random letters or digits, in the directory of `path`, with
-    /// the permissions of a new file. Some filesystems can't remove an open
-    /// file: drop the file first.
+    /// Tries to copy the destination's permissions. Some filesystems can't
+    /// remove an open file, so drop the file first.
     fn beside(path: &Path) -> std::io::Result<(Self, Arc<File>)> {
         use std::{hash::BuildHasher, os::unix::fs::OpenOptionsExt};
         const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -198,7 +197,12 @@ impl TempFile {
                 .mode(0o666)
                 .open(&temp);
             match opened {
-                Ok(file) => return Ok((Self { path: Some(temp) }, Arc::new(file))),
+                Ok(file) => {
+                    if let Ok(replaced) = std::fs::metadata(path) {
+                        let _ = file.set_permissions(replaced.permissions());
+                    }
+                    return Ok((Self { path: Some(temp) }, Arc::new(file)));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 1 << 16 => {
                     attempts += 1;
                 }
@@ -247,17 +251,8 @@ pub fn write_file(
             .map(|c| c * chunk..((c + 1) * chunk).min(size))
             .collect()
     };
-    let temp = || -> std::io::Result<(TempFile, Arc<File>)> {
-        let (temp, file) = TempFile::beside(path)?;
-        // The file keeps the permissions of the one it replaces, where the
-        // filesystem has any.
-        if let Ok(replaced) = std::fs::metadata(path) {
-            let _ = file.set_permissions(replaced.permissions());
-        }
-        Ok((temp, file))
-    };
     let replaced = (|| {
-        let (temp, file) = temp().map_err(output_error)?;
+        let (temp, file) = TempFile::beside(path).map_err(output_error)?;
         let to = FileSink::create(file.clone(), size, direct).map_err(output_error)?;
         // Probe with the last chunk alone. Once parallel writes have begun,
         // retrying a refused write could hide a failure in another worker.
@@ -289,18 +284,26 @@ pub fn write_file(
                 };
                 transfer(Plan::new(chunks()), from, &to, pool, 1)
             };
-            if path.exists() {
-                let (temp, file) = temp()?;
-                front_to_back(file)?;
-                Ok(temp.persist(path)?)
-            } else {
-                let file = File::options().write(true).create_new(true).open(path)?;
-                front_to_back(Arc::new(file)).inspect_err(|_| {
-                    let _ = std::fs::remove_file(path);
-                })
-            }
+            write_sequential(path, front_to_back)
         }
         replaced => replaced,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_sequential(
+    path: &Path,
+    write: impl Fn(Arc<File>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if path.exists() {
+        let (temp, file) = TempFile::beside(path)?;
+        write(file)?;
+        Ok(temp.persist(path)?)
+    } else {
+        let file = File::options().write(true).create_new(true).open(path)?;
+        write(Arc::new(file)).inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
     }
 }
 
@@ -532,6 +535,45 @@ mod tests {
     use super::{DIRECT_ALIGN, FileSource};
     use crate::transfer::pool::SLAB_SIZE;
     use std::{fs::File, ops::Range, sync::Arc};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_sequential_write_preserves_a_concurrent_save() {
+        use super::{Error, write_sequential};
+        use std::{fs, os::unix::fs::FileExt};
+
+        let dir = std::env::temp_dir().join(format!("st_retry_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output");
+        let other = dir.join("other");
+        let result = write_sequential(&path, |file| {
+            file.write_all_at(b"partial", 0)?;
+            fs::write(&other, b"complete")?;
+            fs::rename(&other, &path)?;
+            Err(Error::Stopped)
+        });
+        assert!(matches!(result, Err(Error::Stopped)));
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_sequential_write_leaves_no_partial_file() {
+        use super::{Error, write_sequential};
+        use std::{fs, io, os::unix::fs::FileExt};
+
+        let dir = std::env::temp_dir().join(format!("st_partial_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("output");
+        let result = write_sequential(&path, |file| {
+            file.write_all_at(b"partial", 0)?;
+            Err(io::Error::from_raw_os_error(libc::EPERM).into())
+        });
+        assert!(matches!(result, Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EPERM)));
+        fs::remove_dir(dir).unwrap();
+    }
 
     struct Rng(u64);
     impl Rng {
