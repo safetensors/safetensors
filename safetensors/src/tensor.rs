@@ -1917,13 +1917,16 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reserved.safetensors");
-        let error = serialize_to_file(tensors, None, &path).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("tensor name `__metadata__` is reserved"),
-            "{error}"
-        );
-        assert!(!path.exists());
+        let metadata = HashMap::from([("format".to_string(), "pt".to_string())]);
+        for metadata in [None, Some(metadata)] {
+            let error = serialize_to_file(tensors.clone(), metadata, &path).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("tensor name `__metadata__` is reserved"),
+                "{error}"
+            );
+            assert!(!path.exists());
+        }
     }
 }
