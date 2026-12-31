@@ -88,6 +88,22 @@ impl Drop for CudaEvent {
     }
 }
 
+pub(crate) fn reader_device(
+    device: i32,
+    stream: u64,
+) -> Result<super::transfer::reader::Device, Error> {
+    let api = api().ok_or_else(|| Error::Other("no CUDA runtime is loaded".into()))?;
+    if !(0..MAX_DEVICES as i32).contains(&device) {
+        return Err(Error::Other(format!("invalid CUDA device {device}").into()));
+    }
+    Ok(super::transfer::reader::Device {
+        id: device as u32,
+        ready: Arc::new(CudaEvent::record(api, device, stream as _)?),
+        space: Arc::new(CudaDevice::new(api, device)?),
+        pool: api.with_device(device, |_| pinned_pool(api))?,
+    })
+}
+
 /// A CUDA device's memory, copied to on the device's stream
 pub struct CudaDevice {
     api: &'static CudaApi,

@@ -16,7 +16,8 @@ use std::sync::OnceLock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer as RawMTLBuffer, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
+    MTLBuffer as RawMTLBuffer, MTLCreateSystemDefaultDevice, MTLDevice, MTLResource,
+    MTLResourceOptions, MTLStorageMode,
 };
 
 #[derive(Debug)]
@@ -112,4 +113,19 @@ impl MTLBuffer {
     pub fn nbytes(&self) -> usize {
         self.nbytes
     }
+}
+
+/// Return a host-writable span of a shared Metal buffer.
+///
+/// # Safety
+///
+/// `buffer` must be a live `id<MTLBuffer>` for the duration of the access.
+pub unsafe fn host_address(buffer: usize, offset: usize, len: usize) -> Option<usize> {
+    // SAFETY: the caller retains the PyTorch storage that owns the buffer.
+    let buffer = unsafe { (buffer as *const ProtocolObject<dyn RawMTLBuffer>).as_ref()? };
+    if buffer.storageMode() != MTLStorageMode::Shared || offset.checked_add(len)? > buffer.length()
+    {
+        return None;
+    }
+    (buffer.contents().as_ptr() as usize).checked_add(offset)
 }

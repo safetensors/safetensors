@@ -6,6 +6,8 @@ mod dlpack;
 mod metal;
 
 mod engine;
+#[cfg(unix)]
+mod reader;
 
 use core::slice;
 use memmap2::{Mmap, MmapOptions};
@@ -3796,6 +3798,11 @@ fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(deserialize, m)?)?;
     m.add_class::<TensorStream>()?;
     m.add_class::<PrefetchLoader>()?;
+    #[cfg(unix)]
+    {
+        m.add_class::<reader::Reader>()?;
+        m.add_class::<reader::ReadRequest>()?;
+    }
     m.add_class::<TensorSpec>()?;
     m.add_class::<FileLayout>()?;
     m.add_class::<TensorMeta>()?;
