@@ -586,7 +586,7 @@ def _flatten(
 ) -> Dict[str, TensorSpec]:
     _evaluate_tensors_for_save(tensors)
     flattened = {}
-    synchronized = set()
+    cuda_devices = set()
     for k, v in tensors.items():
         # XXX: doing this check later on instead of in _evaluate_tensors_for_save
         # since on old versions of torch, SparseTensorImpl do not implement is_contiguous
@@ -600,10 +600,7 @@ def _flatten(
             )
         if from_cuda and v.device.type == "cuda":
             v = v.detach().resolve_conj().resolve_neg()
-            # the tensor is read once the work queued on it so far completed
-            if v.device not in synchronized:
-                torch.cuda.current_stream(v.device).synchronize()
-                synchronized.add(v.device)
+            cuda_devices.add(v.device)
             flattened[k] = TensorSpec.cuda(
                 dtype=str(v.dtype).split(".")[-1],
                 shape=v.shape,
@@ -617,4 +614,8 @@ def _flatten(
             shape=v.shape,
             data=_to_ndarray(v),
         )
+    # Resolving later views can queue more work on the same stream. Wait for
+    # all of it before the native writer reads the tensors on its own streams.
+    for device in cuda_devices:
+        torch.cuda.current_stream(device).synchronize()
     return flattened
