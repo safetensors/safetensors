@@ -145,6 +145,12 @@ pub struct Reader {
 }
 
 /// A reservation belongs to the submitting thread. Submit or drop it before closing.
+///
+/// ```compile_fail,E0277
+/// use byte_mover::transfer::reader::Batch;
+/// fn send<T: Send>() {}
+/// send::<Batch<'static, ()>>();
+/// ```
 pub struct Batch<'a, T> {
     pending: Arc<Pending<T>>,
     admission: Admission<'a>,
@@ -439,3 +445,6 @@ impl<T> Slot<T> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
