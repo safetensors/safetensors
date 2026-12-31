@@ -38,8 +38,11 @@ indefinitely.
 `FileSource` reads from a file. On Linux, `transfer::write_file` saves a
 complete file and replaces an existing destination only on success. Its
 `Source` must fill every byte of each requested range, including on retry.
-For example, the Python bindings combine `Memory::gather_into` calls for
-the host and each device. Each call leaves the other spans untouched.
+`transfer::write` accepts host buffers in file order. The Python bindings
+use the same writer via `transfer::write_with_devices` to mix host
+and device inputs. The device callback owns the slab until the copies
+finish. If it cannot confirm completion, it retains the affected inputs
+and retires the slab.
 
 ## Queued reads
 

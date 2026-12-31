@@ -6,9 +6,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(target_os = "linux")]
+use super::pool::Slab;
 use super::{
     cuda::{CudaApi, CudaError, DeviceGuard, Event, Stream, api},
-    memory::{Gather, Scatter, StridedCopy},
+    memory::{Scatter, StridedCopy},
     pool::{Backing, SLAB_SIZE, SlabPool},
     transfer::{Error, Fence, Staged},
 };
@@ -197,23 +199,72 @@ impl Scatter for CudaDevice {
     }
 }
 
-impl Gather for CudaDevice {
-    unsafe fn gather(&self, dst: &mut [u8], copies: &[StridedCopy]) -> Result<(), Error> {
+#[cfg(target_os = "linux")]
+pub(super) struct CudaCopy<'a, T> {
+    pub src: u64,
+    pub owner: &'a Arc<T>,
+    pub dst: std::ops::Range<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl CudaDevice {
+    /// # Safety
+    ///
+    /// The destination ranges must be disjoint and within the slab. Each
+    /// source must be readable on this device as long as its owner lives.
+    pub(super) unsafe fn gather<T>(
+        &self,
+        slab: Slab,
+        copies: &[CudaCopy<'_, T>],
+    ) -> Result<Slab, Error> {
         let api = self.api;
-        let done = api.with_device(self.device, |d| {
-            let issued = copies.iter().try_for_each(|c| {
-                let to = dst[c.dst..c.dst + c.width].as_mut_ptr();
-                api.memcpy_d2h_async(to, c.src as u64, c.width, self.stream)
-            });
-            let done = issued.and_then(|()| CudaEvent::record_on(api, d, self.stream));
-            if done.is_err() {
-                // `dst` is the caller's again on return: nothing may write it
-                let _ = api.stream_sync(self.stream);
-            }
-            done
-        })?;
-        done.wait()
+        api.with_device(self.device, |d| {
+            gather_on_stream(
+                slab,
+                copies,
+                |dst, src, len| api.memcpy_d2h_async(dst, src, len, self.stream),
+                || CudaEvent::record_on(api, d, self.stream),
+                || api.stream_sync(self.stream),
+            )
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn gather_on_stream<T, E: Fence>(
+    mut slab: Slab,
+    copies: &[CudaCopy<'_, T>],
+    mut submit: impl FnMut(*mut u8, u64, usize) -> Result<(), CudaError>,
+    record: impl FnOnce() -> Result<E, CudaError>,
+    synchronize: impl FnOnce() -> Result<(), CudaError>,
+) -> Result<Slab, Error> {
+    let dst = slab.as_mut_ptr();
+    let mut attempted = 0;
+    let issued = copies.iter().try_for_each(|copy| {
+        attempted += 1;
+        submit(dst.wrapping_add(copy.dst.start), copy.src, copy.dst.len())
+    });
+    let done = issued
+        .and_then(|()| record())
+        .map_err(Error::from)
+        .and_then(|event| event.wait());
+    if let Err(err) = done {
+        if let Err(sync) = synchronize() {
+            let reason = format!("{err} (stream synchronization also failed with {sync})");
+            return Err(retire_pending_gather(slab, &copies[..attempted], reason));
+        }
+        return Err(err);
+    }
+    Ok(slab)
+}
+
+#[cfg(target_os = "linux")]
+fn retire_pending_gather<T>(slab: Slab, pending: &[CudaCopy<'_, T>], reason: String) -> Error {
+    for copy in pending {
+        std::mem::forget(Arc::clone(copy.owner));
+    }
+    slab.retire(reason.clone());
+    Error::Other(reason.into())
 }
 
 /// Page-locked host memory, which devices copy from and to asynchronously

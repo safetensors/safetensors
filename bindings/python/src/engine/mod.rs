@@ -15,7 +15,7 @@ use byte_mover::transfer::{self, memory, pool};
 #[cfg(all(unix, target_endian = "little"))]
 pub use byte_mover::transfer::read;
 #[cfg(target_os = "linux")]
-pub use save::{Location, save};
+pub(crate) use save::save;
 #[cfg(unix)]
 pub(crate) use {
     cuda_memory::{available, reader_device},

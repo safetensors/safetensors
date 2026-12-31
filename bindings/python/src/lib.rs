@@ -73,13 +73,13 @@ struct TensorSpec {
 /// Where a spec's bytes are
 enum Data {
     Host(PyUntypedBuffer),
-    /// `len` bytes at `ptr` on a CUDA device, which `_owner` keeps alive
     Cuda {
         #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         ptr: u64,
         len: usize,
         device: i32,
-        _owner: Py<PyAny>,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        owner: Arc<Py<PyAny>>,
     },
 }
 
@@ -153,7 +153,7 @@ impl TensorSpec {
                 ptr: data_ptr,
                 len,
                 device,
-                _owner: owner,
+                owner: Arc::new(owner),
             },
         })
     }
@@ -217,6 +217,15 @@ fn host_specs(tensor_dict: &HashMap<String, Py<TensorSpec>>) -> PyResult<()> {
     }
 }
 
+fn host_bytes(buffer: &PyUntypedBuffer) -> &[u8] {
+    let len = buffer.len_bytes();
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: the spec holds this C-contiguous buffer throughout serialization.
+    unsafe { slice::from_raw_parts(buffer.buf_ptr() as *const u8, len) }
+}
+
 impl View for &TensorSpec {
     fn dtype(&self) -> Dtype {
         self.dtype
@@ -230,12 +239,7 @@ impl View for &TensorSpec {
         let Data::Host(buffer) = &self.data else {
             panic!("device memory read as host memory")
         };
-        let len = buffer.len_bytes();
-        if len == 0 {
-            return Cow::Borrowed(&[]);
-        }
-        // SAFETY: `buffer` keeps `len` contiguous bytes alive at this address
-        Cow::Borrowed(unsafe { slice::from_raw_parts(buffer.buf_ptr() as *const u8, len) })
+        Cow::Borrowed(host_bytes(buffer))
     }
 
     fn data_len(&self) -> usize {
@@ -308,10 +312,6 @@ fn serialize<'b>(
     Ok(pybytes)
 }
 
-/// Threads that write a file in `serialize_file`
-#[cfg(target_os = "linux")]
-const SAVE_THREADS: usize = 16;
-
 /// Writes the file `serialize_to_file` writes, its header and tensor offsets
 /// from `file_layout`, the tensors' bytes from their buffers.
 #[cfg(target_os = "linux")]
@@ -326,38 +326,17 @@ fn write_tensors(
         metadata,
     )
     .map_err(|e| e.to_string())?;
-    let tensors: Vec<_> = layout
+    let tensors = layout
         .tensors
         .iter()
-        .map(|(name, range)| match &tensor_dict[name].get().data {
-            Data::Host(buffer) => (
-                range.clone(),
-                buffer.buf_ptr() as u64,
-                engine::Location::Host,
-            ),
-            Data::Cuda { ptr, device, .. } => {
-                (range.clone(), *ptr, engine::Location::Cuda(*device))
-            }
-        })
-        .collect();
-    let size = layout.header.len() + layout.data_len;
-    // SAFETY: each spec holds a buffer of `data_len` bytes, the length of its
-    // range, or vouches for as many at its device address (see `TensorSpec::cuda`)
-    unsafe {
-        engine::save(
-            filename,
-            &layout.header,
-            &tensors,
-            size,
-            SAVE_THREADS,
-            direct,
-        )
-    }
-    .map_err(|e| e.to_string())?;
+        .map(|(name, _)| &tensor_dict[name].get().data);
+    engine::save(filename, &layout.header, tensors, direct).map_err(|e| e.to_string())?;
     Ok(layout)
 }
 
 /// Serializes raw data into file.
+///
+/// Keep the tensor buffers unchanged until the call returns.
 ///
 /// On Linux, a tensor on a CUDA device (`TensorSpec.cuda`) is read from the
 /// device: work that writes it must be complete before the call.

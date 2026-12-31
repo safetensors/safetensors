@@ -8,6 +8,7 @@ pub type Event = *mut c_void;
 type Err = c_int;
 
 const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+#[cfg(target_os = "linux")]
 const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 const CUDA_EVENT_DISABLE_TIMING: c_uint = 0x2;
 const CUDA_STREAM_NON_BLOCKING: c_uint = 0x1;
@@ -156,6 +157,7 @@ impl CudaApi {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub fn memcpy_d2h_async(
         &self,
         dst: *mut u8,
