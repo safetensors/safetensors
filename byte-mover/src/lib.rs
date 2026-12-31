@@ -1,4 +1,7 @@
-//! Reads byte ranges of files into memory the caller owns.
+//! Moves byte ranges between files and memory.
+//!
+//! Use [`transfer`] for a plan of chunks to read or write, or [`Mover`] for
+//! individual reads submitted as they are needed.
 //!
 //! Reads are queued on a [`Mover`], run by a pool of threads that `pread` or
 //! drive an io_uring each, and reaped one by one, each with the id it was
@@ -35,6 +38,7 @@
 mod pool;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod ring;
+pub mod transfer;
 
 use std::{
     io,

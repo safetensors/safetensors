@@ -18,6 +18,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "safetensors/**"
+      - "byte-mover/**"
       - "bindings/python/**"
       - "README.md"
       - ".github/workflows/python-release.yml"

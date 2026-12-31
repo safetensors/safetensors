@@ -14,9 +14,8 @@ use super::{
     pool::SlabPool,
     transfer::{CHUNK_SIZE, Plan, Sink, transfer},
 };
-
-/// The largest alignment of offset, length and buffer a direct read may need
-pub(super) const DIRECT_ALIGN: usize = 4096;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use byte_mover::DIRECT_ALIGN;
 
 /// A file read or written with `O_DIRECT` where the filesystem allows it; on
 /// macOS, read with `F_NOCACHE`

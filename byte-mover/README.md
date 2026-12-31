@@ -1,6 +1,17 @@
 # byte-mover
 
-An internal Rust crate for reading file ranges into caller-owned memory on Unix.
+An internal Rust crate for moving bytes between files and memory on Unix.
+
+## Planned transfers
+
+The Python bindings use `transfer` for loading, prefetching and saving.
+The caller splits the work into file ranges and supplies a `Source` and a
+`Sink`. Workers claim ranges from the `Plan`. A sink can read directly into
+its destination or use a staging buffer from a shared `SlabPool`.
+When a copy runs asynchronously, the pool waits for its `Fence` before
+reusing the buffer.
+
+## Queued reads
 
 Queue reads on a long-lived `Mover` and collect each result by ID as it
 finishes. Any thread can submit reads or collect results. The caller handles
@@ -32,7 +43,7 @@ assert_eq!(done.id, 7);
 done.result?;
 ```
 
-## Backends
+### Backends
 
 - `Mover::threads(n)` runs `pread` on `n` worker threads.
 - `Mover::rings(n, depth)` runs one io_uring per worker, each with up to

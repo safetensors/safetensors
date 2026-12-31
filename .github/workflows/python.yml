@@ -6,6 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "safetensors/**"
+      - "byte-mover/**"
       - "bindings/python/**"
       - "README.md"
       - "Dockerfile.s390x.test"

@@ -8,14 +8,14 @@ mod file;
 mod loader;
 #[cfg(unix)]
 mod memory;
-#[cfg(unix)]
-mod pool;
 #[cfg(all(unix, target_endian = "little"))]
 mod read;
 #[cfg(target_os = "linux")]
 mod save;
+
 #[cfg(unix)]
-mod transfer;
+use byte_mover::transfer::{self, pool};
+
 #[cfg(all(unix, target_endian = "little"))]
 pub use read::read;
 #[cfg(target_os = "linux")]
