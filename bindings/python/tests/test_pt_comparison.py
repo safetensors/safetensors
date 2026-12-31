@@ -6,7 +6,7 @@ import unittest
 import torch
 
 from safetensors import SafetensorError, TensorSpec, safe_open, serialize
-from safetensors.torch import load, load_file, save, save_file
+from safetensors.torch import _SAVE_FROM_CUDA, load, load_file, save, save_file
 
 
 try:
@@ -286,6 +286,38 @@ class TorchTestCase(unittest.TestCase):
             {k: v.cpu() for k, v in data.items()}, metadata={"format": "pt"}
         )
         self.assertEqual(written, expected)
+
+    @unittest.skipUnless(
+        _SAVE_FROM_CUDA and torch.cuda.is_available(), "direct CUDA save unavailable"
+    )
+    def test_save_file_waits_for_cuda_views(self):
+        from unittest import mock
+
+        # Observe the order directly so a fast kernel can't hide a missing wait.
+        resolve_conj = torch.Tensor.resolve_conj
+
+        def resolve(tensor):
+            if tensor.is_cuda and tensor.is_conj():
+                wait.assert_not_called()
+            return resolve_conj(tensor)
+
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            data = {
+                "plain": torch.ones(1, device="cuda"),
+                "conj": torch.tensor([1 + 2j], device="cuda").conj(),
+            }
+            with (
+                mock.patch.object(
+                    torch.cuda.Stream,
+                    "synchronize",
+                    autospec=True,
+                    side_effect=torch.cuda.Stream.synchronize,
+                ) as wait,
+                mock.patch.object(torch.Tensor, "resolve_conj", resolve),
+            ):
+                self.assertSavedAsSave(data)
+                wait.assert_called_once_with(stream)
 
     def test_serialize_rejects_device_memory(self):
         spec = TensorSpec.cuda(
