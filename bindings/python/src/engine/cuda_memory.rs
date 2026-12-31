@@ -336,6 +336,123 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    struct EventResult(bool);
+
+    #[cfg(target_os = "linux")]
+    impl Fence for EventResult {
+        fn wait(&self) -> Result<(), Error> {
+            if self.0 {
+                Ok(())
+            } else {
+                Err(failure("wait").into())
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gather_releases_both_endpoints_only_after_completion() {
+        for stage in ["success", "submit", "record", "wait"] {
+            for synced in [false, true] {
+                let pool = SlabPool::host(1, 4);
+                let owners = [Arc::new(()), Arc::new(()), Arc::new(())];
+                let copies: Vec<_> = owners
+                    .iter()
+                    .enumerate()
+                    .map(|(i, owner)| CudaCopy {
+                        src: i as u64,
+                        owner,
+                        dst: i..i + 1,
+                    })
+                    .collect();
+                let result = gather_on_stream(
+                    pool.acquire().unwrap(),
+                    &copies,
+                    |_, src, _| match (stage, src) {
+                        ("submit", 1) => Err(failure("submit")),
+                        _ => Ok(()),
+                    },
+                    || match stage {
+                        "record" => Err(failure("record")),
+                        _ => Ok(EventResult(stage != "wait")),
+                    },
+                    || if synced { Ok(()) } else { Err(failure("sync")) },
+                );
+                let unknown = stage != "success" && !synced;
+                if stage == "success" {
+                    drop(result.unwrap());
+                } else {
+                    let error = result.err().unwrap().to_string();
+                    assert!(error.contains(stage));
+                    assert_eq!(error.contains("sync"), unknown);
+                }
+                assert_eq!(pool.acquire().is_err(), unknown);
+                for (i, owner) in owners.into_iter().enumerate() {
+                    let retained = Arc::downgrade(&owner);
+                    drop(owner);
+                    let attempted = stage != "submit" || i < 2;
+                    assert_eq!(retained.upgrade().is_some(), unknown && attempted);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_gather_and_worker_failures_keep_the_old_file_and_pending_input() {
+        use byte_mover::transfer::{CHUNK_SIZE, Region, write_with_devices};
+        use std::{fs, io::Write, sync::mpsc, time::Duration};
+
+        let path = std::env::temp_dir().join(format!("st_gather_{}", std::process::id()));
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+        let probe_offset = 2 * CHUNK_SIZE.get();
+        let owner = Arc::new(());
+        let retained = Arc::downgrade(&owner);
+        let input = Region::Device {
+            input: owner,
+            len: probe_offset + 1,
+        };
+        let (started, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let result = write_with_devices(&path, [input], Some(false), None, |mut slab, copies| {
+            let copy = &copies[0];
+            if copy.offset == probe_offset {
+                slab[0] = 1;
+                return Ok(slab);
+            }
+            if copy.offset == 0 {
+                waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("second worker did not reach the device copy");
+                return Err(Error::Other("ordinary failure".into()));
+            }
+            started.send(()).unwrap();
+            let pending = CudaCopy {
+                src: 0,
+                owner: copy.input,
+                dst: copy.dst.clone(),
+            };
+            gather_on_stream(
+                slab,
+                &[pending],
+                |_, _, _| Ok(()),
+                || Ok(EventResult(false)),
+                || Err(failure("sync")),
+            )
+        });
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(bytes, b"keep");
+        assert!(retained.upgrade().is_some());
+    }
+
     #[test]
     fn scatter_reports_the_original_failure_after_successful_sync() {
         let pool = SlabPool::host(1, 64);

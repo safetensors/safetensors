@@ -598,6 +598,69 @@ mod tests {
     use crate::transfer::pool::SLAB_SIZE;
     use std::{fs::File, ops::Range, sync::Arc};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn buffered_writes_retry_a_refusal_only_before_any_progress() {
+        use super::{Error, IoSlice, RetrySequential, Write, io, write_all_vectored};
+
+        struct RefuseAfter(usize);
+        impl Write for RefuseAfter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let save = |limit| {
+            let mut slices = vec![IoSlice::new(b"ab"); libc::UIO_MAXIOV as usize + 1];
+            write_all_vectored(RefuseAfter(limit), &mut slices)
+        };
+        assert!(matches!(save(0), Err(Error::Other(e)) if e.is::<RetrySequential>()));
+        assert!(matches!(save(1), Err(Error::Io(e)) if e.raw_os_error() == Some(libc::EPERM)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vectored_writes_resume_after_short_writes_and_interrupts() {
+        use super::{Error, IoSlice, Write, io, write_all_vectored};
+
+        #[derive(Default)]
+        struct Short {
+            bytes: Vec<u8>,
+            interrupted: bool,
+        }
+
+        impl Write for Short {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.bytes.is_empty() && !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.write(&bytes[..bytes.len().min(2)])
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let slices = [IoSlice::new(b"abc"), IoSlice::new(b"defg")];
+        let mut output = Short::default();
+        write_all_vectored(&mut output, &mut slices.clone()).unwrap();
+        assert_eq!(output.bytes, b"abcdefg");
+
+        let result = write_all_vectored(&mut [0; 4][..], &mut slices.clone());
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+    }
+
     struct Rng(u64);
     impl Rng {
         fn below(&mut self, n: usize) -> usize {

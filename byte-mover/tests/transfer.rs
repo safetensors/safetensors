@@ -213,6 +213,80 @@ fn cancellation_stops_workers_without_hiding_a_failure() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn buffered_host_writes_preserve_order_across_many_slices() {
+    use byte_mover::transfer::write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::temp_dir().join(format!("byte_mover_host_{}", std::process::id()));
+    File::create_new(&path).unwrap();
+    let bytes: Vec<_> = (0..2 * libc::UIO_MAXIOV + 3).map(|i| i as u8).collect();
+    let parts = bytes.chunks(1).flat_map(|part| [part, &[]]);
+    write(&path, parts, None).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    write(&path, [b"".as_slice()], Some(false)).unwrap();
+    let saved = std::fs::metadata(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(saved.len(), 0);
+    assert_eq!(saved.permissions().mode() & 0o777, 0o640);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_host_writes_handle_empty_and_unaligned_files() {
+    use byte_mover::{DIRECT_ALIGN, transfer::write};
+
+    let path = std::env::temp_dir().join(format!("byte_mover_direct_host_{}", std::process::id()));
+    File::create_new(&path).unwrap();
+    let bytes = [7; DIRECT_ALIGN + 1];
+    for len in [bytes.len(), 1, 0] {
+        write(&path, [&bytes[..len]], Some(true)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), &bytes[..len]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_and_device_parts_share_chunks() {
+    use byte_mover::transfer::{Region, write_with_devices};
+
+    let path = std::env::temp_dir().join(format!("byte_mover_mixed_{}", std::process::id()));
+    File::create_new(&path).unwrap();
+    let mut device = vec![0; CHUNK_SIZE.get()];
+    device[..3].copy_from_slice(b"abc");
+    device[CHUNK_SIZE.get() - 3..].copy_from_slice(b"xyz");
+    let regions = [
+        Region::Host(b"hdr"),
+        Region::Host(b""),
+        Region::Device {
+            input: device.as_slice(),
+            len: device.len(),
+        },
+        Region::Host(b"host"),
+        Region::Device {
+            input: b"!",
+            len: 1,
+        },
+    ];
+    write_with_devices(&path, regions, Some(false), None, |mut slab, copies| {
+        for copy in copies {
+            let src = &copy.input[copy.offset..][..copy.dst.len()];
+            slab[copy.dst.clone()].copy_from_slice(src);
+        }
+        Ok(slab)
+    })
+    .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(&bytes[..3], b"hdr");
+    assert_eq!(bytes[3..][..device.len()], device);
+    assert_eq!(&bytes[3 + device.len()..], b"host!");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn failed_sources_leave_the_destination_intact() {
     use byte_mover::transfer::write_file;
 
