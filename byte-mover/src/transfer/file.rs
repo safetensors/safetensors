@@ -216,6 +216,18 @@ impl TempFile {
         self.path = None;
         Ok(())
     }
+
+    fn probe_rename(self, path: &Path) -> std::io::Result<()> {
+        if path.symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        let (probe, file) = Self::beside(path)?;
+        drop(file);
+        match probe.persist(self.path.as_ref().unwrap()) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -235,6 +247,10 @@ impl Drop for TempFile {
 /// The source must cover the entire file and allow repeated reads. If the
 /// filesystem refuses the initial write at the end of the file, the transfer
 /// restarts in order. A source error or cancellation aborts the save.
+///
+/// On mounts that refuse temporary files or renames, a new file may need
+/// another sequential pass directly at `path`. A failed pass can leave a
+/// partial file. Removing it by name could delete another writer's save.
 #[cfg(target_os = "linux")]
 pub fn write_file(
     path: &Path,
@@ -251,8 +267,7 @@ pub fn write_file(
             .map(|c| c * chunk..((c + 1) * chunk).min(size))
             .collect()
     };
-    let replaced = (|| {
-        let (temp, file) = TempFile::beside(path).map_err(output_error)?;
+    let regular = |file: Arc<File>| {
         let to = FileSink::create(file.clone(), size, direct).map_err(output_error)?;
         // Probe with the last chunk alone. Once parallel writes have begun,
         // retrying a refused write could hide a failure in another worker.
@@ -267,27 +282,37 @@ pub fn write_file(
         transfer(Plan::new(last), from, &Probe(&to), pool, 1)?;
         transfer(Plan::new(chunks.into()), from, &to, pool, threads)?;
         // drops the padding of a direct write
-        file.set_len(size).map_err(output_error)?;
-        temp.persist(path).map_err(output_error)?;
-        Ok(())
-    })();
-    match replaced {
-        // Object store mounts only take a file written front to back, with no
-        // truncation or write at an offset; some have no rename either, and
-        // then only take a new file.
-        Err(Error::Other(e)) if e.is::<RetrySequential>() => {
-            let front_to_back = |file: Arc<File>| {
-                let to = FileSink {
-                    file,
-                    direct: None,
-                    size,
-                };
-                transfer(Plan::new(chunks()), from, &to, pool, 1)
-            };
-            write_sequential(path, front_to_back)
-        }
-        replaced => replaced,
+        file.set_len(size).map_err(output_error)
+    };
+    let try_new_first = match TempFile::beside(path) {
+        Ok((temp, file)) => match regular(file) {
+            Ok(()) => match temp.persist(path) {
+                Err(e) if refused(&e) => true,
+                result => return Ok(result?),
+            },
+            Err(Error::Other(e)) if e.is::<RetrySequential>() => match temp.probe_rename(path) {
+                Ok(()) => false,
+                Err(e) if staging_refused(&e) => true,
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) => return Err(e),
+        },
+        Err(e) if refused(&e) => true,
+        Err(e) => return Err(e.into()),
+    };
+    // Some object store mounts only accept writes in order, without truncation.
+    let front_to_back = |file| {
+        let to = FileSink {
+            file,
+            direct: None,
+            size,
+        };
+        transfer(Plan::new(chunks()), from, &to, pool, 1)
+    };
+    if try_new_first && let Some(file) = create_new(path)? {
+        return front_to_back(file);
     }
+    write_sequential(path, front_to_back)
 }
 
 #[cfg(target_os = "linux")]
@@ -295,15 +320,28 @@ fn write_sequential(
     path: &Path,
     write: impl Fn(Arc<File>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if path.exists() {
-        let (temp, file) = TempFile::beside(path)?;
-        write(file)?;
-        Ok(temp.persist(path)?)
-    } else {
-        let file = File::options().write(true).create_new(true).open(path)?;
-        write(Arc::new(file)).inspect_err(|_| {
-            let _ = std::fs::remove_file(path);
-        })
+    let published = match TempFile::beside(path) {
+        Ok((temp, file)) => {
+            write(file)?;
+            temp.persist(path)
+        }
+        Err(e) => Err(e),
+    };
+    match published {
+        Err(e) if staging_refused(&e) => match create_new(path)? {
+            Some(file) => write(file),
+            None => Err(e.into()),
+        },
+        result => Ok(result?),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_new(path: &Path) -> std::io::Result<Option<Arc<File>>> {
+    match File::options().write(true).create_new(true).open(path) {
+        Ok(file) => Ok(Some(Arc::new(file))),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -324,11 +362,21 @@ impl std::fmt::Display for RetrySequential {
 impl std::error::Error for RetrySequential {}
 
 #[cfg(target_os = "linux")]
-fn output_error(e: std::io::Error) -> Error {
-    if matches!(
+fn refused(e: &std::io::Error) -> bool {
+    matches!(
         e.raw_os_error(),
         Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EINVAL)
-    ) {
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn staging_refused(e: &std::io::Error) -> bool {
+    refused(e) || matches!(e.raw_os_error(), Some(libc::EACCES | libc::EXDEV))
+}
+
+#[cfg(target_os = "linux")]
+fn output_error(e: std::io::Error) -> Error {
+    if refused(&e) {
         Error::Other(Box::new(RetrySequential))
     } else {
         Error::Io(e)
