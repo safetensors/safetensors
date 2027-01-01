@@ -205,6 +205,28 @@ class TorchTestCase(unittest.TestCase):
                 self.assertEqual(reloaded.shape, (0, 4))
 
     @requires_fp4
+    def test_load_empty_fp4_deterministic(self):
+        packed = torch.empty((2, 0), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        payload = save({"weights": packed})
+
+        deterministic = torch.utils.deterministic
+        self.addCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+        fill = deterministic.fill_uninitialized_memory
+        self.addCleanup(setattr, deterministic, "fill_uninitialized_memory", fill)
+        torch.use_deterministic_algorithms(True)
+        deterministic.fill_uninitialized_memory = True
+
+        with torch.device("meta"):
+            loaded = load(payload)["weights"]
+        self.assertEqual(loaded.device.type, "cpu")
+        self.assertEqual(loaded.dtype, packed.dtype)
+        self.assertEqual(loaded.shape, packed.shape)
+
+    @requires_fp4
     def test_load_fp4_odd_last_dimension(self):
         # The file format allows this empty shape, but PyTorch packs pairs per row.
         header = b'{"test":{"dtype":"F4","shape":[0,3],"data_offsets":[0,0]}}'

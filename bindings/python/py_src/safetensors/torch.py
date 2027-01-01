@@ -483,9 +483,13 @@ def _view2torch(safeview) -> Dict[str, torch.Tensor]:
             # PyTorch packs two FP4 values per element along the last dimension.
             shape = [*shape[:-1], shape[-1] // 2]
         if len(v["data"]) == 0:
-            # Workaround because frombuffer doesn't accept zero-size tensors
+            # torch.frombuffer rejects empty buffers.
             assert any(x == 0 for x in shape)
-            arr = torch.empty(shape, dtype=dtype, device="cpu")
+            if v["dtype"] == "F4":
+                # PyTorch cannot fill FP4 tensors in deterministic mode.
+                arr = torch.empty(shape, dtype=torch.uint8, device="cpu").view(dtype)
+            else:
+                arr = torch.empty(shape, dtype=dtype, device="cpu")
         else:
             arr = torch.frombuffer(v["data"], dtype=dtype).reshape(shape)
         if sys.byteorder == "big" and arr.element_size() > 1:
