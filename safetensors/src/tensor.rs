@@ -658,11 +658,14 @@ impl TryFrom<HashMetadata> for Metadata {
         let metadata = hashdata.metadata.map(|map| map.0);
         let UniqueMap(tensors) = hashdata.tensors;
         let mut tensors: Vec<_> = tensors.into_iter().collect();
-        // We need to sort by offsets
-        // Previous versions might have a different ordering
-        // Than we expect (Not aligned ordered, but purely name ordered,
-        // or actually any order).
-        tensors.sort_by_key(|(_, left)| left.data_offsets);
+        // Headers can list tensors in any order. For empty tensors sharing a
+        // range, use the same order as `prepare`.
+        tensors.sort_by(|(lname, left), (rname, right)| {
+            left.data_offsets
+                .cmp(&right.data_offsets)
+                .then_with(|| right.dtype.cmp(&left.dtype))
+                .then_with(|| lname.cmp(rname))
+        });
         Metadata::new(metadata, tensors)
     }
 }
@@ -1843,6 +1846,21 @@ mod tests {
             })
             .collect();
         assert_eq!(layout.tensors, expected);
+    }
+
+    #[test]
+    fn test_layout_empty_tensors_at_same_offset() {
+        let empty = |dtype| TensorView::new(dtype, vec![0], &[]).unwrap();
+        let tensors = [
+            ("z", empty(Dtype::F64)),
+            ("b", empty(Dtype::F32)),
+            ("a", empty(Dtype::F32)),
+            ("y", empty(Dtype::F64)),
+            ("d", empty(Dtype::F16)),
+            ("c", empty(Dtype::F16)),
+            ("data", TensorView::new(Dtype::U8, vec![1], &[1]).unwrap()),
+        ];
+        check_layout(&tensors, None);
     }
 
     #[test]
