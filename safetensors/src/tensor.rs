@@ -748,22 +748,28 @@ impl Metadata {
 
             start = e;
 
-            // Bound non-zero dims even when a zero dim makes the tensor empty:
-            // consumers still derive strides from them.
+            // Compute the product in u128 so tensors whose bit count exceeds
+            // usize::MAX (e.g. >512 MiB F32 on 32-bit targets) still validate
+            // when their byte size fits in usize. Bound non-zero dims even
+            // when a zero dim makes the tensor empty: consumers still derive
+            // strides from them.
             let nbits = info
                 .shape
                 .iter()
                 .filter(|&&d| d != 0)
-                .try_fold(info.dtype.bitsize(), |acc, &d| acc.checked_mul(d))
+                .try_fold(info.dtype.bitsize() as u128, |acc, &d| {
+                    acc.checked_mul(d as u128)
+                })
                 .ok_or(SafeTensorError::ValidationOverflow)?;
-            let nbits = if info.shape.contains(&0) { 0 } else { nbits };
-
-            if nbits % 8 != 0 {
+            let size = usize::try_from(nbits.div_ceil(8))
+                .map_err(|_| SafeTensorError::ValidationOverflow)?;
+            let size = if info.shape.contains(&0) {
+                0
+            } else if !nbits.is_multiple_of(8) {
                 return Err(SafeTensorError::MisalignedSlice);
-            }
-            let size = nbits
-                .checked_div(8)
-                .ok_or(SafeTensorError::ValidationOverflow)?;
+            } else {
+                size
+            };
 
             if e - s != size {
                 return Err(SafeTensorError::TensorInvalidInfo);
@@ -1766,6 +1772,117 @@ mod tests {
         assert!(matches!(
             SafeTensors::deserialize(&serialized),
             Err(SafeTensorError::ValidationOverflow)
+        ));
+    }
+
+    #[test]
+    fn test_validation_bit_count_overflow_fits_in_bytes() {
+        // An element count where `nelements * bitsize` overflows `usize`,
+        // while the resulting byte size (`nelements * 4`) still fits in `usize`.
+        // On 32-bit targets this matches tensors >512 MiB (e.g. DeBERTa-v2
+        // embeddings at 196_761_600 F32 elements = ~787 MB).
+        let elem_count = (usize::MAX / Dtype::F32.bitsize()) + 1;
+        let byte_len = elem_count * 4;
+        assert!(
+            Metadata::new(
+                None,
+                vec![(
+                    "emb".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F32,
+                        shape: vec![elem_count],
+                        data_offsets: (0, byte_len),
+                    },
+                )],
+            )
+            .is_ok()
+        );
+
+        // Empty tensor with the same non-zero dim also validates.
+        assert!(
+            Metadata::new(
+                None,
+                vec![(
+                    "emb".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F32,
+                        shape: vec![0, elem_count],
+                        data_offsets: (0, 0),
+                    },
+                )],
+            )
+            .is_ok()
+        );
+
+        // Byte size exceeding `usize::MAX` must still return ValidationOverflow.
+        let too_large = (usize::MAX / 4) + 1;
+        assert!(matches!(
+            Metadata::new(
+                None,
+                vec![(
+                    "emb".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F32,
+                        shape: vec![too_large],
+                        data_offsets: (0, 0),
+                    },
+                )],
+            ),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+
+        // Same byte-size overflow check applies when a zero dim is present.
+        assert!(matches!(
+            Metadata::new(
+                None,
+                vec![(
+                    "emb".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F32,
+                        shape: vec![0, too_large],
+                        data_offsets: (0, 0),
+                    },
+                )],
+            ),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+
+        // Sub-byte tensor at `usize::MAX + 0.5` bytes with a zero dim must still overflow.
+        #[cfg(target_pointer_width = "32")]
+        let half_byte_over_max = vec![0, 7, 1_227_133_513];
+        #[cfg(target_pointer_width = "64")]
+        let half_byte_over_max = vec![0, 31, 1_190_112_520_884_487_201];
+        assert!(matches!(
+            Metadata::new(
+                None,
+                vec![(
+                    "f4".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F4,
+                        shape: half_byte_over_max,
+                        data_offsets: (0, 0),
+                    },
+                )],
+            ),
+            Err(SafeTensorError::ValidationOverflow)
+        ));
+
+        // Sub-byte unaligned tensor whose bit count exceeds usize::MAX still fails misalignment.
+        let unaligned_f4 = (usize::MAX / Dtype::F4.bitsize()) + 2;
+        assert!(unaligned_f4 % 2 == 1);
+        assert!(matches!(
+            Metadata::new(
+                None,
+                vec![(
+                    "f4".to_string(),
+                    TensorInfo {
+                        dtype: Dtype::F4,
+                        shape: vec![unaligned_f4],
+                        data_offsets: (0, 0),
+                    },
+                )],
+            ),
+            Err(SafeTensorError::MisalignedSlice)
         ));
     }
 
