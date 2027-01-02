@@ -610,12 +610,121 @@ pub struct Metadata {
 }
 
 /// Header fields as they appear in the file, before sorting tensors by offset.
-#[derive(Deserialize)]
 struct HashMetadata {
-    #[serde(rename = "__metadata__")]
     metadata: Option<UniqueMap<String>>,
-    #[serde(flatten)]
-    tensors: UniqueMap<TensorInfo>,
+    tensors: Vec<TensorInfo>,
+    index_map: HashMap<String, usize>,
+}
+
+enum HeaderKey {
+    Metadata,
+    Tensor(String),
+}
+
+impl<'de> Deserialize<'de> for HeaderKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HeaderKeyVisitor;
+
+        impl Visitor<'_> for HeaderKeyVisitor {
+            type Value = HeaderKey;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "__metadata__" {
+                    Ok(HeaderKey::Metadata)
+                } else {
+                    Ok(HeaderKey::Tensor(v.to_string()))
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v == "__metadata__" {
+                    Ok(HeaderKey::Metadata)
+                } else {
+                    Ok(HeaderKey::Tensor(v))
+                }
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                match core::str::from_utf8(v) {
+                    Ok(s) => self.visit_str(s),
+                    Err(_) => Err(serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Bytes(v),
+                        &self,
+                    )),
+                }
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                match String::from_utf8(v) {
+                    Ok(s) => self.visit_string(s),
+                    Err(e) => Err(serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Bytes(&e.into_bytes()),
+                        &self,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(HeaderKeyVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for HashMetadata {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HashMetadataVisitor;
+
+        impl<'de> Visitor<'de> for HashMetadataVisitor {
+            type Value = HashMetadata;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("struct HashMetadata")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut metadata: Option<Option<UniqueMap<String>>> = None;
+                let capacity = map.size_hint().unwrap_or(0).min(4096);
+                let mut tensors = Vec::with_capacity(capacity);
+                let mut index_map = HashMap::with_capacity(capacity);
+
+                while let Some(key) = map.next_key::<HeaderKey>()? {
+                    match key {
+                        HeaderKey::Metadata => {
+                            if metadata.is_some() {
+                                return Err(serde::de::Error::duplicate_field("__metadata__"));
+                            }
+                            metadata = Some(map.next_value()?);
+                        }
+                        HeaderKey::Tensor(name) => match index_map.entry(name) {
+                            Entry::Vacant(entry) => {
+                                let info: TensorInfo = map.next_value()?;
+                                let index = tensors.len();
+                                tensors.push(info);
+                                entry.insert(index);
+                            }
+                            Entry::Occupied(entry) => {
+                                return Err(serde::de::Error::custom(format_args!(
+                                    "duplicate key `{}`",
+                                    entry.key()
+                                )));
+                            }
+                        },
+                    }
+                }
+
+                Ok(HashMetadata {
+                    metadata: metadata.flatten(),
+                    tensors,
+                    index_map,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(HashMetadataVisitor)
+    }
 }
 
 /// A header map that rejects duplicate keys during deserialization.
@@ -655,15 +764,41 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMap<V> {
 impl TryFrom<HashMetadata> for Metadata {
     type Error = SafeTensorError;
     fn try_from(hashdata: HashMetadata) -> Result<Self, Self::Error> {
-        let metadata = hashdata.metadata.map(|map| map.0);
-        let UniqueMap(tensors) = hashdata.tensors;
-        let mut tensors: Vec<_> = tensors.into_iter().collect();
+        let HashMetadata {
+            metadata,
+            mut tensors,
+            mut index_map,
+        } = hashdata;
+        let metadata = metadata.map(|map| map.0);
         // We need to sort by offsets
         // Previous versions might have a different ordering
         // Than we expect (Not aligned ordered, but purely name ordered,
         // or actually any order).
-        tensors.sort_by_key(|(_, left)| left.data_offsets);
-        Metadata::new(metadata, tensors)
+        if !tensors.is_sorted_by_key(|t| t.data_offsets) {
+            let mut order: Vec<usize> = (0..tensors.len()).collect();
+            order.sort_by_key(|&i| tensors[i].data_offsets);
+            let mut new_indices = vec![0; tensors.len()];
+            for (new_idx, &old_idx) in order.iter().enumerate() {
+                new_indices[old_idx] = new_idx;
+            }
+            for index in index_map.values_mut() {
+                *index = new_indices[*index];
+            }
+            for i in 0..tensors.len() {
+                while new_indices[i] != i {
+                    let target = new_indices[i];
+                    tensors.swap(i, target);
+                    new_indices.swap(i, target);
+                }
+            }
+        }
+        let metadata = Self {
+            metadata,
+            tensors,
+            index_map,
+        };
+        metadata.validate()?;
+        Ok(metadata)
     }
 }
 
@@ -1872,5 +2007,225 @@ mod tests {
     #[test]
     fn test_layout_no_tensors() {
         check_layout(&[], None);
+    }
+
+    #[test]
+    fn test_deserialize_unsorted_header_offsets() {
+        let header = br#"{"third":{"dtype":"U32","shape":[1],"data_offsets":[5,9]},"fourth":{"dtype":"I64","shape":[1],"data_offsets":[9,17]},"second":{"dtype":"U16","shape":[2],"data_offsets":[1,5]},"first":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[
+            10, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43, 44, 45, 46, 47,
+        ]);
+
+        let loaded = SafeTensors::deserialize(&bytes).unwrap();
+        let (_, metadata) = SafeTensors::read_metadata(&bytes).unwrap();
+        assert_eq!(
+            metadata.offset_keys(),
+            ["first", "second", "third", "fourth"]
+        );
+
+        let first = loaded.tensor("first").unwrap();
+        assert_eq!(first.dtype(), Dtype::U8);
+        assert_eq!(first.shape(), [1]);
+        assert_eq!(first.data(), &[10]);
+
+        let second = loaded.tensor("second").unwrap();
+        assert_eq!(second.dtype(), Dtype::U16);
+        assert_eq!(second.shape(), [2]);
+        assert_eq!(second.data(), &[20, 21, 22, 23]);
+
+        let third = loaded.tensor("third").unwrap();
+        assert_eq!(third.dtype(), Dtype::U32);
+        assert_eq!(third.shape(), [1]);
+        assert_eq!(third.data(), &[30, 31, 32, 33]);
+
+        let fourth = loaded.tensor("fourth").unwrap();
+        assert_eq!(fourth.dtype(), Dtype::I64);
+        assert_eq!(fourth.shape(), [1]);
+        assert_eq!(fourth.data(), &[40, 41, 42, 43, 44, 45, 46, 47]);
+    }
+
+    #[test]
+    fn test_deserialize_metadata_null_and_duplicate_field() {
+        let null_meta =
+            r#"{"__metadata__":null,"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+        let parsed: Metadata = serde_json::from_str(null_meta).unwrap();
+        assert!(parsed.metadata().is_none());
+        assert_eq!(parsed.offset_keys(), ["a"]);
+
+        for dup in [
+            r#"{"__metadata__":{"k":"v"},"__metadata__":{"k2":"v2"}}"#,
+            r#"{"__metadata__":null,"__metadata__":{"k":"v"}}"#,
+            r#"{"__metadata__":{"k":"v"},"\u005f\u005fmetadata\u005f\u005f":{"k":"v"}}"#,
+        ] {
+            let err = serde_json::from_str::<Metadata>(dup).unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate field `__metadata__`"),
+                "{err}"
+            );
+        }
+
+        let value = serde_json::json!({
+            "__metadata__": {"format": "pt"},
+            "b": {"dtype": "I16", "shape": [2], "data_offsets": [1, 5]},
+            "a": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
+        });
+        let from_val: Metadata = serde_json::from_value(value).unwrap();
+        assert_eq!(from_val.metadata().as_ref().unwrap()["format"], "pt");
+        assert_eq!(from_val.offset_keys(), ["a", "b"]);
+        assert_eq!(from_val.info("a").unwrap().dtype, Dtype::U8);
+        assert_eq!(from_val.info("b").unwrap().dtype, Dtype::I16);
+    }
+
+    #[test]
+    fn test_deserialize_untrusted_size_hint_and_byte_keys() {
+        use serde::de::value::{BytesDeserializer, Error as ValueError};
+        use serde::forward_to_deserialize_any;
+
+        struct ByteBufKeyDeserializer(Vec<u8>);
+
+        impl<'de> Deserializer<'de> for ByteBufKeyDeserializer {
+            type Error = ValueError;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_byte_buf(self.0)
+            }
+
+            forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        enum KeyMode<'a> {
+            Bytes(&'a [u8]),
+            ByteBuf(Vec<u8>),
+        }
+
+        struct MockHeaderMap<'a> {
+            hint: Option<usize>,
+            entries: Vec<(KeyMode<'a>, &'a str)>,
+            idx: usize,
+        }
+
+        impl<'de> MapAccess<'de> for MockHeaderMap<'de> {
+            type Error = ValueError;
+
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                if self.idx >= self.entries.len() {
+                    return Ok(None);
+                }
+                match &self.entries[self.idx].0 {
+                    KeyMode::Bytes(b) => seed.deserialize(BytesDeserializer::new(b)).map(Some),
+                    KeyMode::ByteBuf(b) => seed
+                        .deserialize(ByteBufKeyDeserializer(b.clone()))
+                        .map(Some),
+                }
+            }
+
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let json = self.entries[self.idx].1;
+                self.idx += 1;
+                let mut de = serde_json::Deserializer::from_str(json);
+                seed.deserialize(&mut de).map_err(serde::de::Error::custom)
+            }
+
+            fn size_hint(&self) -> Option<usize> {
+                self.hint
+            }
+        }
+
+        struct MockHeaderDeserializer<'a>(MockHeaderMap<'a>);
+
+        impl<'de> Deserializer<'de> for MockHeaderDeserializer<'de> {
+            type Error = ValueError;
+
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(self.0)
+            }
+
+            forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        // Untrusted huge size_hint values must be clamped and never panic/OOM.
+        for huge_hint in [usize::MAX, usize::MAX / 128] {
+            let parsed = Metadata::deserialize(MockHeaderDeserializer(MockHeaderMap {
+                hint: Some(huge_hint),
+                entries: vec![],
+                idx: 0,
+            }))
+            .unwrap();
+            assert!(parsed.offset_keys().is_empty());
+        }
+
+        // Valid UTF-8 byte & byte_buf keys for both __metadata__ and tensors.
+        let parsed = Metadata::deserialize(MockHeaderDeserializer(MockHeaderMap {
+            hint: Some(3),
+            entries: vec![
+                (KeyMode::Bytes(b"__metadata__"), r#"{"src":"bytes"}"#),
+                (
+                    KeyMode::Bytes(b"a"),
+                    r#"{"dtype":"U8","shape":[1],"data_offsets":[0,1]}"#,
+                ),
+                (
+                    KeyMode::ByteBuf(b"b".to_vec()),
+                    r#"{"dtype":"I16","shape":[1],"data_offsets":[1,3]}"#,
+                ),
+            ],
+            idx: 0,
+        }))
+        .unwrap();
+        assert_eq!(parsed.metadata().as_ref().unwrap()["src"], "bytes");
+        assert_eq!(parsed.offset_keys(), ["a", "b"]);
+
+        let parsed_buf_meta = Metadata::deserialize(MockHeaderDeserializer(MockHeaderMap {
+            hint: Some(1),
+            entries: vec![(
+                KeyMode::ByteBuf(b"__metadata__".to_vec()),
+                r#"{"src":"byte_buf"}"#,
+            )],
+            idx: 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed_buf_meta.metadata().as_ref().unwrap()["src"],
+            "byte_buf"
+        );
+
+        // Invalid UTF-8 byte & byte_buf keys must be rejected cleanly.
+        assert!(
+            Metadata::deserialize(MockHeaderDeserializer(MockHeaderMap {
+                hint: Some(1),
+                entries: vec![(
+                    KeyMode::Bytes(&[0xff]),
+                    r#"{"dtype":"U8","shape":[0],"data_offsets":[0,0]}"#
+                )],
+                idx: 0,
+            }))
+            .is_err()
+        );
+        assert!(
+            Metadata::deserialize(MockHeaderDeserializer(MockHeaderMap {
+                hint: Some(1),
+                entries: vec![(
+                    KeyMode::ByteBuf(vec![0xff]),
+                    r#"{"dtype":"U8","shape":[0],"data_offsets":[0,0]}"#
+                )],
+                idx: 0,
+            }))
+            .is_err()
+        );
     }
 }
